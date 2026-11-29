@@ -8,6 +8,7 @@ from torch.autograd.function import once_differentiable
 
 from .._internal.elementwise import sum_partials
 from .._internal.linear import _aligned, linear, linear_input_vjp, linear_weight_vjp_fp32
+from .._internal.linear import _forward as _linear_forward
 
 _PASSES = {
     "tl.disable_wgmma": True,
@@ -16,6 +17,8 @@ _PASSES = {
 }
 _MMA_K = 32
 _BIAS_ROWS = 64
+_WEIGHT_COPY_ROWS = 256
+_ROSA_WEIGHT_COPY_ROWS = 128
 
 
 def _base_value(routed, shared, has_shared, row, col):
@@ -85,7 +88,10 @@ def _deepembed_lookup(rank, vocab, id_dtype, backward=False, need_dp=False, need
 @tilelang.jit(pass_configs=_PASSES)
 def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, backward=False):
     rows = T.dynamic("rows")
-    block_m, block_n, block_k = 16, 64, _MMA_K
+    wide = channels % 128 == 0
+    block_m = 64 if backward and wide else 32
+    block_n, block_k = (128 if wide else 64), _MMA_K
+    policy = T.GemmWarpPolicy.Square if wide else T.GemmWarpPolicy.FullCol
     row_shape = (rows, channels)
 
     @T.prim_func
@@ -109,13 +115,17 @@ def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, ba
                 scale = T.alloc_fragment((block_m, block_n), T.float32)
                 T.clear(scale)
                 for k in T.serial(T.ceildiv(rank, block_k)):
-                    for i, j in T.Parallel(block_m, block_k):
-                        row, inner = bm * block_m + i, k * block_k + j
-                        features[i, j] = T.if_then_else(row < rows and inner < rank, SS[row, inner], T.bfloat16(0))
-                    for i, j in T.Parallel(block_k, block_n):
-                        inner, col = k * block_k + i, bn * block_n + j
-                        weights[i, j] = T.if_then_else(inner < rank and col < channels, S2[inner, col], T.bfloat16(0))
-                    T.gemm(features, weights, scale, policy=T.GemmWarpPolicy.FullCol)
+                    if backward and wide and rank % 2 == 0:
+                        T.copy(SS[bm * block_m, k * block_k], features)
+                        T.copy(S2[k * block_k, bn * block_n], weights)
+                    else:
+                        for i, j in T.Parallel(block_m, block_k):
+                            row, inner = bm * block_m + i, k * block_k + j
+                            features[i, j] = T.if_then_else(row < rows and inner < rank, SS[row, inner], T.bfloat16(0))
+                        for i, j in T.Parallel(block_k, block_n):
+                            inner, col = k * block_k + i, bn * block_n + j
+                            weights[i, j] = T.if_then_else(inner < rank and col < channels, S2[inner, col], T.bfloat16(0))
+                    T.gemm(features, weights, scale, policy=policy)
             if rosa_dim:
                 embedding = T.alloc_shared((block_m, block_k), T.bfloat16)
                 projection = T.alloc_shared((block_n, block_k), T.bfloat16)
@@ -127,7 +137,7 @@ def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, ba
                     token = T.if_then_else(row < rows, RosaIDs[row], T.cast(-1, id_dtype))
                     T.device_assert(token < vocab)
                     ids[i] = token
-                for k in T.serial(T.ceildiv(rosa_dim, block_k)):
+                for k in T.Pipelined(T.ceildiv(rosa_dim, block_k), num_stages=2):
                     for i, j in T.Parallel(block_m, block_k):
                         token, inner = ids[i], k * block_k + j
                         embedding[i, j] = T.if_then_else(
@@ -138,116 +148,217 @@ def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, ba
                         projection[i, j] = T.if_then_else(
                             col < channels and inner < rosa_dim, RosaProj[col, inner], T.bfloat16(0)
                         )
-                    T.gemm(embedding, projection, rosa, transpose_B=True, policy=T.GemmWarpPolicy.FullCol)
+                    T.gemm(embedding, projection, rosa, transpose_B=True, policy=policy)
+            # Load and store contiguous tiles separately from the math so
+            # TileLang can vectorize global memory accesses.
+            output_values = T.alloc_fragment((block_m, block_n), T.bfloat16)
+            if backward:
+                T.copy(DY[bm * block_m, bn * block_n], output_values)
+            else:
+                T.copy(Routed[bm * block_m, bn * block_n], output_values)
+            if has_shared:
+                shared_values = T.alloc_fragment((block_m, block_n), T.bfloat16)
+                T.copy(Shared[bm * block_m, bn * block_n], shared_values)
+            if has_res:
+                res_values = T.alloc_fragment((block_m, block_n), T.bfloat16)
+                T.copy(Res[bm * block_m, bn * block_n], res_values)
             for i, j in T.Parallel(block_m, block_n):
-                row, col = bm * block_m + i, bn * block_n + j
-                if row < rows and col < channels:
-                    value = T.alloc_var(T.float32)
-                    if backward:
-                        value = T.cast(DY[row, col], T.float32)
-                    else:
-                        value = _base_value(Routed, Shared, has_shared, row, col)
-                    if rank:
-                        projected = T.cast(T.cast(scale[i, j], T.bfloat16), T.float32)
-                        biased = T.cast(T.ieee_add(projected, T.cast(S0[col], T.float32)), T.bfloat16)
-                        value = T.cast(T.cast(T.ieee_mul(value, T.cast(biased, T.float32)), T.bfloat16), T.float32)
-                    if rosa_dim:
-                        token = ids[i]
-                        delta = T.if_then_else(
-                            token >= 0 and token < vocab, T.cast(T.cast(rosa[i, j], T.bfloat16), T.float32), 0.0
-                        )
-                        value = T.cast(T.cast(T.ieee_add(value, delta), T.bfloat16), T.float32)
-                    if has_res:
-                        value = T.ieee_add(value, T.cast(Res[row, col], T.float32))
-                    Y[row, col] = T.cast(value, T.bfloat16)
+                col = bn * block_n + j
+                value = T.cast(output_values[i, j], T.float32)
+                if has_shared:
+                    value = T.cast(T.cast(T.ieee_add(value, T.cast(shared_values[i, j], T.float32)), T.bfloat16), T.float32)
+                if rank:
+                    projected = T.cast(T.cast(scale[i, j], T.bfloat16), T.float32)
+                    bias = T.if_then_else(col < channels, T.cast(S0[col], T.float32), 0.0)
+                    biased = T.cast(T.ieee_add(projected, bias), T.bfloat16)
+                    value = T.cast(T.cast(T.ieee_mul(value, T.cast(biased, T.float32)), T.bfloat16), T.float32)
+                if rosa_dim:
+                    token = ids[i]
+                    delta = T.if_then_else(
+                        token >= 0 and token < vocab, T.cast(T.cast(rosa[i, j], T.bfloat16), T.float32), 0.0
+                    )
+                    value = T.cast(T.cast(T.ieee_add(value, delta), T.bfloat16), T.float32)
+                if has_res:
+                    value = T.ieee_add(value, T.cast(res_values[i, j], T.float32))
+                output_values[i, j] = T.cast(value, T.bfloat16)
+            T.copy(output_values, Y[bm * block_m, bn * block_n])
 
     return cmix_epilogue
 
 
 @tilelang.jit(pass_configs=_PASSES)
-def _epilogue_projection_vjp(channels, features, vocab, id_dtype, has_shared, rosa, weight_grad):
-    """Build BF16 operands from caller inputs one MMA group at a time."""
+def _epilogue_weight_vjp(channels, features, vocab, id_dtype, has_shared, need_bias, aligned_rows):
+    """Recompute elementwise operands as row-major tiles before the transposed MMA."""
     rows = T.dynamic("rows")
-    block_m, block_n, block_k = 16, 32, _MMA_K
-    out_rows, reduction = (channels, rows) if weight_grad else (rows, channels)
-    out_shape = (channels, features) if rosa and weight_grad else (features, channels) if weight_grad else (
-        vocab if rosa else rows, features
-    )
+    rosa = vocab > 0
+    block_m, block_n, threads = (64, 32, 128) if rosa else (16, 16, 64)
+    copy_k = _ROSA_WEIGHT_COPY_ROWS if rosa else _WEIGHT_COPY_ROWS
+    bias_groups = copy_k // _BIAS_ROWS
+    out_shape = (channels, features) if rosa else (features, channels)
+    if need_bias:
+        # Each channel uses two lanes for its even and odd rows, as in the
+        # standalone bias VJP. Lay out adjacent groups on separate warps.
+        scale_layout = T.Fragment(
+            (bias_groups, _BIAS_ROWS, block_n),
+            forward_thread_fn=lambda g, i, j: (g % 2) * 32 + (i % 2) * block_n + j,
+            forward_index_fn=lambda g, i, j: (g // 2) * (_BIAS_ROWS // 2) + i // 2,
+        )
 
     @T.prim_func
-    def cmix_projection_vjp(
+    def cmix_weight_vjp(
         DY: T.Tensor((rows, channels), T.bfloat16),
         Routed: T.Tensor((0,) if rosa else (rows, channels), T.bfloat16),
         Shared: T.Tensor((rows, channels) if has_shared else (0,), T.bfloat16),
         IDs: T.Tensor((rows,) if rosa else (0,), id_dtype),
-        Projected: T.Tensor((vocab if rosa else rows, features) if weight_grad else (0,), T.bfloat16),
-        Weight: T.Tensor(
-            (0,) if weight_grad else (channels, features) if rosa else (features, channels), T.bfloat16
-        ),
-        Out: T.Tensor(out_shape, T.float32 if rosa and not weight_grad else T.bfloat16),
+        Projected: T.Tensor((rows, features), T.bfloat16),
+        Out: T.Tensor(out_shape, T.bfloat16),
+        Partial: T.Tensor((T.ceildiv(rows, _BIAS_ROWS), channels) if need_bias else (0,), T.float32),
     ):
-        with T.Kernel(T.ceildiv(features, block_n), T.ceildiv(out_rows, block_m), threads=128) as (bn, bm):
-            left = T.alloc_shared((block_m, block_k), T.bfloat16)
-            right = T.alloc_shared((block_k, block_n), T.bfloat16)
+        with T.Kernel(T.ceildiv(channels, block_n), T.ceildiv(features, block_m), threads=threads) as (bn, bm):
+            left = T.alloc_shared((copy_k, block_m), T.bfloat16)
+            right = T.alloc_shared((copy_k, block_n), T.bfloat16)
             acc = T.alloc_fragment((block_m, block_n), T.float32)
             T.clear(acc)
-            for k in T.serial(T.ceildiv(reduction, block_k)):
-                for i, j in T.Parallel(block_m, block_k):
-                    if weight_grad:
-                        row, col = k * block_k + j, bm * block_m + i
-                    else:
-                        row, col = bm * block_m + i, k * block_k + j
-                    lhs = T.alloc_var(T.bfloat16, init=0.0)
-                    if row < rows and col < channels:
-                        if rosa:
-                            token = IDs[row]
-                            if token >= 0 and token < vocab:
-                                lhs = DY[row, col]
-                        else:
-                            lhs = _scale_grad(Routed, Shared, DY, has_shared, row, col)
-                    left[i, j] = lhs
-                for i, j in T.Parallel(block_k, block_n):
-                    inner, feature = k * block_k + i, bn * block_n + j
-                    rhs = T.alloc_var(T.bfloat16, init=0.0)
-                    if inner < reduction and feature < features:
-                        if rosa and weight_grad:
-                            token = IDs[inner]
-                            if token >= 0 and token < vocab:
-                                rhs = Projected[token, feature]
-                        elif weight_grad:
-                            rhs = Projected[inner, feature]
-                        elif rosa:
-                            rhs = Weight[inner, feature]
-                        else:
-                            rhs = Weight[feature, inner]
-                    right[i, j] = rhs
-                T.gemm(left, right, acc, policy=T.GemmWarpPolicy.FullCol)
-            if rosa and not weight_grad:
-                # Scatter from shared memory with explicit scalar addresses. The
-                # MMA fragment's vectorized store cannot represent token atomics.
-                scatter = T.alloc_shared((block_m, block_n), T.bfloat16)
-                T.copy(acc, scatter)
-                T.sync_threads()
-                thread = T.get_thread_binding()
-                for step in T.serial(block_m * block_n // 128):
-                    index = step * 128 + thread
-                    i, j = index // block_n, index % block_n
-                    row, feature = bm * block_m + i, bn * block_n + j
-                    if row < out_rows and feature < features:
-                        token = IDs[row]
-                        if token >= 0 and token < vocab:
-                            T.atomic_add(Out[token, feature], T.cast(scatter[i, j], T.float32))
-            else:
-                for i, j in T.Parallel(block_m, block_n):
-                    row, feature = bm * block_m + i, bn * block_n + j
-                    if row < out_rows and feature < features:
-                        value = T.cast(acc[i, j], T.bfloat16)
-                        if weight_grad and not rosa:
-                            Out[feature, row] = value
-                        else:
-                            Out[row, feature] = value
+            for k in T.Pipelined(T.ceildiv(rows, copy_k), num_stages=2):
+                if rosa:
+                    tokens = T.alloc_shared((copy_k,), id_dtype)
+                    for i in T.Parallel(copy_k):
+                        row = k * copy_k + i
+                        tokens[i] = T.if_then_else(row < rows, IDs[row], T.cast(-1, id_dtype))
+                if rosa and aligned_rows and features % block_m == 0:
+                    T.copy(Projected[k * copy_k, bm * block_m], left)
+                else:
+                    for i, j in T.Parallel(copy_k, block_m):
+                        row, feature = k * copy_k + i, bm * block_m + j
+                        left[i, j] = T.if_then_else(
+                            row < rows and feature < features, Projected[row, feature], T.bfloat16(0),
+                        )
 
-    return cmix_projection_vjp
+                if need_bias:
+                    dscale = T.alloc_fragment((bias_groups, _BIAS_ROWS, block_n), T.float32)
+                    column_sum = T.alloc_fragment((bias_groups, block_n), T.float32)
+                    T.annotate_layout({dscale: scale_layout})
+                    for g, i, j in T.Parallel(bias_groups, _BIAS_ROWS, block_n):
+                        row, col = (k * bias_groups + g) * _BIAS_ROWS + i, bn * block_n + j
+                        dscale[g, i, j] = 0.0
+                        if row < rows and col < channels:
+                            dscale[g, i, j] = T.cast(_scale_grad(Routed, Shared, DY, has_shared, row, col), T.float32)
+                    for g, i, j in T.Parallel(bias_groups, _BIAS_ROWS, block_n):
+                        right[g * _BIAS_ROWS + i, j] = T.cast(dscale[g, i, j], T.bfloat16)
+                    if bm == 0:
+                        T.reduce_sum(dscale, column_sum, dim=1)
+                        for g, j in T.Parallel(bias_groups, block_n):
+                            part = k * bias_groups + g
+                            col = bn * block_n + j
+                            if part * _BIAS_ROWS < rows and col < channels:
+                                Partial[part, col] = column_sum[g, j]
+                else:
+                    for i, j in T.Parallel(copy_k, block_n):
+                        row, col = k * copy_k + i, bn * block_n + j
+                        if rosa:
+                            token = tokens[i]
+                            right[i, j] = T.if_then_else(
+                                token >= 0 and token < vocab and col < channels, DY[row, col], T.bfloat16(0),
+                            )
+                        else:
+                            right[i, j] = T.if_then_else(
+                                row < rows and col < channels,
+                                _scale_grad(Routed, Shared, DY, has_shared, row, col), T.bfloat16(0),
+                            )
+
+                for group in T.unroll(copy_k // _MMA_K):
+                    if aligned_rows or k * copy_k + group * _MMA_K < rows:
+                        T.gemm(
+                            left[group * _MMA_K:(group + 1) * _MMA_K, :],
+                            right[group * _MMA_K:(group + 1) * _MMA_K, :],
+                            acc, transpose_A=True, policy=T.GemmWarpPolicy.FullCol,
+                        )
+            for i, j in T.Parallel(block_m, block_n):
+                feature, col = bm * block_m + i, bn * block_n + j
+                if feature < features and col < channels:
+                    if rosa:
+                        Out[col, feature] = T.cast(acc[i, j], T.bfloat16)
+                    else:
+                        Out[feature, col] = T.cast(acc[i, j], T.bfloat16)
+
+    return cmix_weight_vjp
+
+
+@tilelang.jit(pass_configs=_PASSES)
+def _epilogue_input_vjp(channels, rank, has_shared):
+    rows = T.dynamic("rows")
+    block_m, block_n, copy_k = 64, 16, 64
+
+    @T.prim_func
+    def cmix_input_vjp(
+        DY: T.Tensor((rows, channels), T.bfloat16),
+        Routed: T.Tensor((rows, channels), T.bfloat16),
+        Shared: T.Tensor((rows, channels) if has_shared else (0,), T.bfloat16),
+        Weight: T.Tensor((rank, channels), T.bfloat16),
+        Out: T.Tensor((rows, rank), T.bfloat16),
+    ):
+        with T.Kernel(T.ceildiv(rank, block_n), T.ceildiv(rows, block_m), threads=128) as (bn, bm):
+            left = T.alloc_shared((block_m, copy_k), T.bfloat16)
+            right = T.alloc_shared((block_n, copy_k), T.bfloat16)
+            acc = T.alloc_fragment((block_m, block_n), T.float32)
+            T.clear(acc)
+            for k in T.Pipelined(T.ceildiv(channels, copy_k), num_stages=2):
+                for i, j in T.Parallel(block_m, copy_k):
+                    row, col = bm * block_m + i, k * copy_k + j
+                    value = T.alloc_var(T.bfloat16, init=0.0)
+                    if row < rows and col < channels:
+                        value = _scale_grad(Routed, Shared, DY, has_shared, row, col)
+                    left[i, j] = value
+                if channels % copy_k == 0:
+                    T.copy(Weight[bn * block_n, k * copy_k], right)
+                else:
+                    for i, j in T.Parallel(block_n, copy_k):
+                        feature, col = bn * block_n + i, k * copy_k + j
+                        right[i, j] = T.if_then_else(
+                            feature < rank and col < channels, Weight[feature, col], T.bfloat16(0)
+                        )
+                for group in T.unroll(copy_k // _MMA_K):
+                    if channels % copy_k == 0 or k * copy_k + group * _MMA_K < channels:
+                        T.gemm(
+                            left[:, group * _MMA_K:(group + 1) * _MMA_K],
+                            right[:, group * _MMA_K:(group + 1) * _MMA_K],
+                            acc, transpose_B=True, policy=T.GemmWarpPolicy.FullRow,
+                        )
+            for i, j in T.Parallel(block_m, block_n):
+                row, feature = bm * block_m + i, bn * block_n + j
+                if row < rows and feature < rank:
+                    Out[row, feature] = T.cast(acc[i, j], T.bfloat16)
+
+    return cmix_input_vjp
+
+
+@tilelang.jit(pass_configs=_PASSES)
+def _rosa_embedding_vjp(features, vocab, id_dtype):
+    rows = T.dynamic("rows")
+    block_rows = 16
+
+    @T.prim_func
+    def rosa_embedding_vjp(
+        DHidden: T.Tensor((rows, features), T.bfloat16),
+        IDs: T.Tensor((rows,), id_dtype),
+        Out: T.Tensor((vocab, features), T.float32),
+    ):
+        with T.Kernel(T.ceildiv(rows, block_rows), threads=128) as br:
+            tokens = T.alloc_shared((block_rows,), id_dtype)
+            for i in T.Parallel(block_rows):
+                row = br * block_rows + i
+                tokens[i] = T.if_then_else(row < rows, IDs[row], T.cast(-1, id_dtype))
+            thread = T.get_thread_binding()
+            for step in T.serial(T.ceildiv(block_rows * features, 128)):
+                index = step * 128 + thread
+                if index < block_rows * features:
+                    row = br * block_rows + index // features
+                    token = tokens[index // features]
+                    if token >= 0 and token < vocab:
+                        feature = index % features
+                        T.atomic_add(Out[token, feature], T.cast(DHidden[row, feature], T.float32))
+
+    return rosa_embedding_vjp
 
 
 @tilelang.jit(pass_configs=_PASSES)
@@ -291,6 +402,10 @@ def _rows(tensor):
     return _kernel_input(tensor.reshape(-1, tensor.shape[-1]))
 
 
+def _use_deepembed_projection_tiles(rows, rank):
+    return rows.shape[0] in (4096, 8192) and rows.shape[1] == 4096 and rank == 16
+
+
 def _forward(routed, shared, normed, ids, s_emb, s1, s2, s0, rosa_ids, rosa_emb, rosa_proj, res):
     rows = _rows(routed)
     rank = 0 if s1 is None else s1.shape[1]
@@ -301,7 +416,11 @@ def _forward(routed, shared, normed, ids, s_emb, s1, s2, s0, rosa_ids, rosa_emb,
             p, ss = rows.new_empty((0, rank)), rows.new_empty((0, rank))
         return routed.clone(), p, ss
     if rank:
-        p = linear(_rows(normed), s1.t())
+        normed_rows = _rows(normed)
+        if _use_deepembed_projection_tiles(normed_rows, rank):
+            p = _linear_forward(normed_rows, s1.t(), None, torch.bfloat16, (32, 16, 2, 128))
+        else:
+            p = linear(normed_rows, s1.t())
         ss = torch.empty_like(p)
         _deepembed_lookup(rank, s_emb.shape[0], _id_dtype(ids))(
             p, _kernel_input(ids.reshape(-1)), _kernel_input(s_emb).view(-1, rank, rank),
@@ -342,7 +461,7 @@ def _vjp(dy, saved, needed):
     empty = dy.new_empty(0)
     empty_ids = dy.new_empty(0, dtype=torch.int32)
     drouted = dnormed = d_s_emb = d_s1 = d_s2 = d_s0 = d_rosa_emb = d_rosa_proj = None
-    channels = routed.shape[-1]
+    channels = dy.shape[-1]
     if s1 is not None:
         rank = s1.shape[1]
         need_dp = needed[2] or needed[5]
@@ -359,20 +478,25 @@ def _vjp(dy, saved, needed):
                 empty, empty, ss, weight, _kernel_input(s0), empty_ids, empty, empty, empty, dy, drouted,
             )
             drouted = drouted.view_as(routed)
-        if needed[7]:
-            partial = dy.new_empty((tilelang.cdiv(dy.shape[0], _BIAS_ROWS), channels), dtype=torch.float32)
-            _epilogue_bias_vjp(channels, has_shared)(rows, shared_rows, dy, partial)
-            d_s0 = sum_partials(partial)
+        partial = dy.new_empty(
+            (tilelang.cdiv(dy.shape[0], _BIAS_ROWS), channels) if needed[7] else (0,),
+            dtype=torch.float32,
+        )
         if needed[6]:
             d_s2 = s2.new_empty(s2.shape)
-            _epilogue_projection_vjp(channels, rank, 0, "int32", has_shared, False, True)(
-                dy, rows, shared_rows, empty_ids, ss, empty, d_s2,
+            _epilogue_weight_vjp(
+                channels, rank, 0, "int32", has_shared, needed[7],
+                dy.shape[0] % _WEIGHT_COPY_ROWS == 0,
+            )(
+                dy, rows, shared_rows, empty_ids, ss, d_s2, partial,
             )
+        if needed[7]:
+            if not needed[6]:
+                _epilogue_bias_vjp(channels, has_shared)(rows, shared_rows, dy, partial)
+            d_s0 = sum_partials(partial)
         if need_dss:
             dss = torch.empty_like(ss)
-            _epilogue_projection_vjp(channels, rank, 0, "int32", has_shared, False, False)(
-                dy, rows, shared_rows, empty_ids, empty, weight, dss,
-            )
+            _epilogue_input_vjp(channels, rank, has_shared)(dy, rows, shared_rows, weight, dss)
             dp = torch.empty_like(p) if need_dp else empty
             emb_shape = (s_emb.shape[0], rank, rank)
             emb = _kernel_input(s_emb).view(emb_shape) if need_dp else empty
@@ -386,21 +510,36 @@ def _vjp(dy, saved, needed):
             if needed[2]:
                 dnormed = linear_input_vjp(dp, s1.t()).view_as(normed)
             if needed[5]:
-                d_s1 = linear_weight_vjp_fp32(dp, _rows(normed)).t().to(s1.dtype).contiguous()
+                normed_rows = _rows(normed)
+                if _use_deepembed_projection_tiles(normed_rows, rank):
+                    d_s1 = _linear_forward(
+                        dp.t().contiguous(), normed_rows.t(), None, s1.dtype, (16, 64, 2, 128),
+                    ).t().contiguous()
+                else:
+                    d_s1 = linear_weight_vjp_fp32(dp, normed_rows).t().to(s1.dtype).contiguous()
     if needed[9] or needed[10]:
         ids = _kernel_input(rosa_ids.reshape(-1))
         vocab, dim = rosa_emb.shape
         if needed[9]:
             accum = rosa_emb.new_zeros(rosa_emb.shape, dtype=torch.float32)
-            _epilogue_projection_vjp(channels, dim, vocab, _id_dtype(ids), False, True, False)(
-                dy, empty, empty, ids, empty, _kernel_input(rosa_proj), accum,
-            )
+            if dy.shape == (4096, 4096) and dim == 128:
+                hidden_grad = _linear_forward(dy, _kernel_input(rosa_proj).t(), None, dy.dtype, (16, 128, 2, 64))
+            else:
+                hidden_grad = linear_input_vjp(dy, rosa_proj)
+            _rosa_embedding_vjp(dim, vocab, _id_dtype(ids))(hidden_grad, ids, accum)
+            del hidden_grad
             d_rosa_emb = accum.to(rosa_emb.dtype)
             del accum
         if needed[10]:
             d_rosa_proj = rosa_proj.new_empty(rosa_proj.shape)
-            _epilogue_projection_vjp(channels, dim, vocab, _id_dtype(ids), False, True, True)(
-                dy, empty, empty, ids, _kernel_input(rosa_emb), empty, d_rosa_proj,
+            valid = (ids >= 0) & (ids < vocab)
+            gathered = torch.nn.functional.embedding(ids.clamp(0, vocab - 1), rosa_emb)
+            gathered.masked_fill_(~valid[:, None], 0)
+            _epilogue_weight_vjp(
+                channels, dim, vocab, _id_dtype(ids), False, False,
+                dy.shape[0] % _ROSA_WEIGHT_COPY_ROWS == 0,
+            )(
+                dy, empty, empty, ids, _kernel_input(gathered), d_rosa_proj, dy.new_empty(0, dtype=torch.float32),
             )
     return drouted, dnormed, d_s_emb, d_s1, d_s2, d_s0, d_rosa_emb, d_rosa_proj
 
@@ -421,11 +560,18 @@ def _backward(ctx, dy, vjp):
     )
 
 
+def _save_epilogue_inputs(ctx, inputs, p, ss):
+    saved = inputs[:-1]
+    if saved[5] is None:
+        saved = (None, None, *saved[2:])
+    ctx.save_for_backward(*saved, p, ss)
+
+
 class _Epilogue(torch.autograd.Function):
     @staticmethod
     def forward(ctx, *inputs):
         y, p, ss = _forward(*inputs)
-        ctx.save_for_backward(*inputs[:-1], p, ss)
+        _save_epilogue_inputs(ctx, inputs, p, ss)
         return y
 
     @staticmethod
@@ -452,7 +598,7 @@ def _compiled_epilogue_fake(routed, shared, normed, ids, s_emb, s1, s2, s0, rosa
 
 def _compiled_epilogue_context(ctx, inputs, output):
     p, ss = output[1:]
-    ctx.save_for_backward(*inputs[:-1], p, ss)
+    _save_epilogue_inputs(ctx, inputs, p, ss)
     ctx.mark_non_differentiable(p, ss)
 
 

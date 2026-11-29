@@ -124,10 +124,11 @@ def pretrain_tmix_wkv_prepare_controls_bf16(
 
     Returns ``(decay_logits, key, value, recurrent_a, recurrent_b, gate, v_first)``.
     Later layers pass the first-layer value with shifted ``x_v`` and all VRes weights.
+    First layers omit ``v_first``, ``x_v``, and all VRes weights.
     """
     if v_first is None:
-        if any(t is not None for t in (v0, v1, v2)):
-            raise ValueError("v0, v1, and v2 require v_first")
+        if any(t is not None for t in (x_v, v0, v1, v2)):
+            raise ValueError("x_v, v0, v1, and v2 require v_first")
     elif any(t is None for t in (x_v, v0, v1, v2)):
         raise ValueError("x_v, v0, v1, and v2 are required with v_first")
 

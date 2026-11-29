@@ -577,6 +577,13 @@ def test_pretrain_cmix_tokenshift_composes_dense_chunks():
         assert torch.equal(got, want)
 
 
+def test_pretrain_cmix_tokenshift_rejects_noncontiguous_dense_input():
+    x = _binary_grid((2, 3, 64)).transpose(0, 1)
+    mix = _binary_grid((64,))
+    with pytest.raises(ValueError, match="^CMix TokenShift requires contiguous x$"):
+        pretrain_cmix_tokenshift_bf16(x, mix)
+
+
 def _epilogue_reference(routed, *, fp32=True, **inputs):
     def compute(tensor):
         return tensor.float() if fp32 else tensor
@@ -688,6 +695,37 @@ def test_pretrain_cmix_deepembed_rosa_epilogue_checks_optional_groups_and_shapes
     for name in ("input_ids", "rosa_tokens"):
         with pytest.raises(ValueError):
             pretrain_cmix_deepembed_rosa_epilogue_bf16(routed, **{**inputs, name: inputs[name].flatten()})
+
+
+def test_pretrain_cmix_rosa_epilogue_does_not_save_moe_outputs():
+    torch.manual_seed(708)
+    shape = (6, 64)
+    routed, shared = (_binary_grid(shape, grad=True) for _ in range(2))
+    inputs = _epilogue_inputs(shape, "rosa", torch.int32, False)
+    inputs["shared_out"] = shared
+    leaves = (routed, *(t for t in inputs.values() if t.requires_grad))
+    dy = _binary_grid(shape, step=1 / 4)
+    expected = _epilogue_reference(routed, **inputs)
+    expected_grads = torch.autograd.grad(expected, leaves, dy)
+    moe_storages = {t.untyped_storage().data_ptr() for t in (routed, shared)}
+    eager = pretrain_cmix_deepembed_rosa_epilogue_bf16
+    compiled = torch.compile(eager, fullgraph=True)
+    compiled(routed, **inputs)
+
+    for call in (eager, compiled):
+        saved_storages = set()
+
+        def pack(tensor):
+            saved_storages.add(tensor.untyped_storage().data_ptr())
+            return tensor.detach()
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+            actual = call(routed, **inputs)
+        assert saved_storages
+        assert not saved_storages.intersection(moe_storages)
+        assert torch.equal(actual, expected)
+        for got, want in zip(torch.autograd.grad(actual, leaves, dy), expected_grads, strict=True):
+            assert torch.equal(got, want)
 
 
 def test_pretrain_cmix_deepembed_rosa_epilogue_saves_only_low_rank_activations():

@@ -702,7 +702,7 @@ pretrain_tmix_wkv_prepare_controls_bf16(
 Prepares WKV controls from preprojected `key` and `value`. Callers can apply their own R/K/V projections, including TransformerEngine quantized linears, and pass receptance directly to the recurrence.
 
 - `key`, `value`, `x_w`, `x_a`, and `x_g` are contiguous CUDA BF16 tensors of the same shape `[B, T, C]` or `[N, C]`. The low-rank matrices use training layout `[C, R]` and `[R, C]`, with independent ranks for each control. Bias and key-control vectors have shape `[C]`. `head_size` is `64`, `128`, or `256` and must divide `C`.
-- For later layers supply `v_first` and the complete group `x_v`, `v0`, `v1`, `v2`. `x_v` is the shifted input to the value-control projection and has the same shape as `value`. For the first layer omit `v_first` and the `v0`, `v1`, `v2` weights.
+- For later layers supply `v_first` and the complete group `x_v`, `v0`, `v1`, `v2`. `x_v` is the shifted input to the value-control projection and has the same shape as `value`. For the first layer omit all five arguments.
 - Returns `(decay_logits, key, value, recurrent_a, recurrent_b, gate, v_first)`, corresponding to outputs `[1:]` of `pretrain_tmix_wkv_prepare_bf16`. On the first layer the last output is the input `value`. Decay logits already include `w0`.
 
 ---

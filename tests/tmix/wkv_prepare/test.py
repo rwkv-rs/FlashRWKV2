@@ -566,5 +566,6 @@ def test_pretrain_wkv_prepare_controls_rejects_incomplete_or_mismatched_vres():
     for name in options:
         with pytest.raises(ValueError):
             pretrain_tmix_wkv_prepare_controls_bf16(*args, **{**options, name: options[name][:-1]})
-    with pytest.raises(ValueError, match="v_first"):
-        pretrain_tmix_wkv_prepare_controls_bf16(*args, v0=bias)
+    for name in ("x_v", "v0", "v1", "v2"):
+        with pytest.raises(ValueError, match="^x_v, v0, v1, and v2 require v_first$"):
+            pretrain_tmix_wkv_prepare_controls_bf16(*args, **{name: options[name]})

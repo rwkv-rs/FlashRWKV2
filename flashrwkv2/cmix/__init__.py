@@ -143,6 +143,8 @@ def pretrain_cmix_tokenshift_bf16(
     else:
         if x.ndim != 3:
             raise ValueError("CMix TokenShift without cu_seqlens requires x [B,T,C]")
+        if not x.is_contiguous():
+            raise ValueError("CMix TokenShift requires contiguous x")
         batch, length, channels = x.shape
         cu_seqlens = torch.arange(batch + 1, device=x.device, dtype=torch.int32) * length
         rows = x.view(batch * length, channels)
