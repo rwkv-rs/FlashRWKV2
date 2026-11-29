@@ -7,6 +7,7 @@ import torch
 
 from ..._internal.elementwise import sum_partials
 from ..._internal.execution import _AutogradContext
+from ..._internal.linear import _aligned
 
 
 @tilelang.jit(pass_configs={"tl.enable_fast_math": False})
@@ -93,7 +94,11 @@ class _VRes(torch.autograd.Function):
         rows = value.reshape(-1, value.shape[-1])
         output = torch.empty_like(rows)
         _forward_kernel(rows.shape[1])(
-            rows, first.view_as(rows), bias, logits.view_as(rows), output
+            _aligned(rows),
+            _aligned(first.view_as(rows)),
+            _aligned(bias),
+            _aligned(logits.view_as(rows)),
+            output,
         )
         ctx.save_for_backward(value, first, bias, logits)
         return output.view_as(value)
@@ -110,11 +115,11 @@ class _VRes(torch.autograd.Function):
             dtype=torch.float32,
         )
         _backward_kernel(rows.shape[1], need_bias)(
-            rows,
-            first.view_as(rows),
-            bias,
-            logits.view_as(rows),
-            grad.contiguous().view_as(rows),
+            _aligned(rows),
+            _aligned(first.view_as(rows)),
+            _aligned(bias),
+            _aligned(logits.view_as(rows)),
+            _aligned(grad.contiguous().view_as(rows)),
             *outputs,
             partial,
         )

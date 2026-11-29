@@ -11,6 +11,8 @@ from utils import TorchOperationRecorder, assert_relative_rmse
 from flashrwkv2.cmix import (
     infer_cmix_forward_varlen,
     pretrain_cmix_bf16,
+    pretrain_cmix_deepembed_rosa_epilogue_bf16,
+    pretrain_cmix_tokenshift_bf16,
 )
 from flashrwkv2.tmix.wkv7 import prepare_tmix_wkv7_recurrent_metadata
 
@@ -373,6 +375,7 @@ def test_cmix_nora_training(stateful):
 
 @pytest.mark.parametrize("channels", (768, 4096))
 def test_cmix_training_packed_and_decode_are_bitwise_equal(channels):
+    from flashrwkv2.cmix import _project
     from flashrwkv2.post_norm.tilelang import norm
 
     torch.manual_seed(103)
@@ -406,10 +409,20 @@ def test_cmix_training_packed_and_decode_are_bitwise_equal(channels):
         train_x, train_mix, train_key, train_value, cu_seqlens=cu,
         initial_shift=train_initial, return_final_state=True,
     )
+    mixed, final = pretrain_cmix_tokenshift_bf16(
+        train_x, train_mix, cu_seqlens=cu, initial_shift=train_initial, return_final_state=True,
+    )
+    adapters = ((None, None, 1.0, False),) * 2
+    separated = (_project(mixed, train_key, train_value, adapters), final)
+    for actual, reference in zip(separated, training, strict=True):
+        assert torch.equal(actual, reference)
     assert torch.equal(training[0], dense_output)
     assert torch.equal(training[1], dense_final)
     upstream = tuple(torch.randn_like(output) for output in training)
     packed_grads = torch.autograd.grad(training, leaves, upstream)
+    separate_grads = torch.autograd.grad(separated, leaves, upstream)
+    for actual, reference in zip(separate_grads, packed_grads, strict=True):
+        assert torch.equal(actual, reference)
     dense_grads = torch.autograd.grad((dense_output, dense_final), leaves, upstream)
     for actual, reference in zip(packed_grads, dense_grads, strict=True):
         assert_relative_rmse(actual, reference, 0.01)
@@ -476,3 +489,243 @@ def test_cmix_invalid_projection_preserves_t1_shift_state():
             max_seqlen=1,
         )
     assert torch.equal(state, before)
+
+
+def _binary_grid(shape, step=1 / 16, *, grad=False):
+    return torch.randint(-8, 9, shape, device="cuda").bfloat16().mul_(step).requires_grad_(grad)
+
+
+def _shift_reference(x, initial, mix, lengths):
+    outputs, finals = [], []
+    for rows, shift in zip(x.flatten(0, -2).float().split(lengths), initial.float(), strict=True):
+        if rows.shape[0]:
+            previous = torch.cat((shift[None], rows[:-1]))
+            outputs.append(rows + (previous - rows) * mix.float())
+            finals.append(rows[-1])
+        else:
+            finals.append(shift)
+    return torch.cat(outputs).to(x.dtype).view_as(x), torch.stack(finals).to(x.dtype)
+
+
+@pytest.mark.parametrize(
+    ("index_dtype", "use_initial", "return_final"),
+    (
+        (None, False, False),
+        pytest.param(torch.int32, True, True, marks=(pytest.mark.memcheck, pytest.mark.racecheck)),
+        (torch.int64, False, True),
+    ),
+)
+def test_pretrain_cmix_tokenshift_matches_reference(index_dtype, use_initial, return_final):
+    torch.manual_seed(705)
+    channels = 64
+    if index_dtype is None:
+        lengths = (3, 3)
+        x = _binary_grid((2, 3, channels), grad=True)
+        cu = None
+    else:
+        lengths = (0, 2, 0, 4, 0)
+        x = _binary_grid((sum(lengths), channels), grad=True)
+        cu = torch.tensor([0, *accumulate(lengths)], device=x.device, dtype=index_dtype)
+    initial = _binary_grid((len(lengths), channels), grad=True) if use_initial else None
+    mix = _binary_grid((channels,), grad=index_dtype != torch.int64)
+    leaves = tuple(t for t in (x, mix, initial) if t is not None and t.requires_grad)
+    default = x.new_zeros((len(lengths), channels))
+    expected = _shift_reference(x, default if initial is None else initial, mix, lengths)
+    expected = expected if return_final else expected[:1]
+    upstream = tuple(_binary_grid(t.shape, step=1 / 4) for t in expected)
+    reference_grads = torch.autograd.grad(expected, leaves, upstream)
+
+    def model(x, mix, initial, cu):
+        output = pretrain_cmix_tokenshift_bf16(
+            x, mix, initial_shift=initial, cu_seqlens=cu, return_final_state=return_final,
+        )
+        return output if return_final else (output,)
+
+    calls = (model,)
+    if index_dtype != torch.int32:
+        calls += (torch.compile(model, fullgraph=True),)
+    for call in calls:
+        actual = call(x, mix, initial, cu)
+        for got, want in zip(actual, expected, strict=True):
+            assert torch.equal(got, want)
+        for got, want in zip(torch.autograd.grad(actual, leaves, upstream), reference_grads, strict=True):
+            assert torch.equal(got, want)
+
+
+def test_pretrain_cmix_tokenshift_composes_dense_chunks():
+    torch.manual_seed(706)
+    x = _binary_grid((2, 5, 64), grad=True)
+    mix = _binary_grid((64,), grad=True)
+    initial = _binary_grid((2, 64), grad=True)
+    leaves = (x, mix, initial)
+    whole = pretrain_cmix_tokenshift_bf16(x, mix, initial_shift=initial, return_final_state=True)
+    mixed_left, shift = pretrain_cmix_tokenshift_bf16(
+        x[:, :2].contiguous(), mix, initial_shift=initial, return_final_state=True,
+    )
+    mixed_right, final = pretrain_cmix_tokenshift_bf16(
+        x[:, 2:].contiguous(), mix, initial_shift=shift, return_final_state=True,
+    )
+    composed = (torch.cat((mixed_left, mixed_right), dim=1), final)
+    upstream = tuple(_binary_grid(t.shape, step=1 / 4) for t in whole)
+    for got, want in zip(composed, whole, strict=True):
+        assert torch.equal(got, want)
+    for got, want in zip(
+        torch.autograd.grad(composed, leaves, upstream),
+        torch.autograd.grad(whole, leaves, upstream),
+        strict=True,
+    ):
+        assert torch.equal(got, want)
+
+
+def _epilogue_reference(routed, *, fp32=True, **inputs):
+    def compute(tensor):
+        return tensor.float() if fp32 else tensor
+
+    out = routed.flatten(0, -2)
+    if "shared_out" in inputs:
+        out = (compute(out) + compute(inputs["shared_out"].flatten(0, -2))).bfloat16()
+    if "s_emb" in inputs:
+        normed, ids, embedding, s1, s2, s0 = (
+            inputs[name] for name in ("normed", "input_ids", "s_emb", "s1", "s2", "s0")
+        )
+        rank = s1.shape[1]
+        p = (compute(normed.flatten(0, -2)) @ compute(s1)).bfloat16()
+        # Round each token's GEMM gradient to BF16 before the FP32 scatter sum.
+        matrices = compute(embedding).view(-1, rank, rank)[ids.flatten().long()].bfloat16()
+        ss = torch.bmm(compute(p[:, None]), compute(matrices)).squeeze(1).bfloat16()
+        scale = ((compute(ss) @ compute(s2)).bfloat16() + s0).bfloat16()
+        out = (compute(out) * compute(scale)).bfloat16()
+    if "rosa_emb" in inputs:
+        ids, embedding, proj = (inputs[name] for name in ("rosa_tokens", "rosa_emb", "rosa_proj"))
+        ids = ids.flatten().long()
+        features = compute(embedding)[ids.clamp_min(0)].bfloat16()
+        rosa = (compute(features) @ compute(proj.t())).bfloat16()
+        out = (compute(out) + compute(rosa.masked_fill(ids[:, None] < 0, 0))).bfloat16()
+    if "residual" in inputs:
+        out = (compute(out) + compute(inputs["residual"].flatten(0, -2))).bfloat16()
+    return out.view_as(routed) if inputs else routed.clone()
+
+
+def _epilogue_inputs(shape, mode, dtype, matrix):
+    channels, rank, rosa_dim, vocab = shape[-1], 16, 128, 5
+    leading = shape[:-1]
+    options = {}
+    if mode in ("all", "shared"):
+        options["shared_out"] = _binary_grid(shape, grad=True)
+    if mode in ("all", "deepembed"):
+        emb_shape = (vocab, rank, rank) if matrix else (vocab, rank * rank)
+        options.update(
+            normed=_binary_grid(shape, grad=True),
+            input_ids=torch.tensor((2, 2, 1, 4, 0, 2), dtype=dtype, device="cuda").view(leading),
+            s_emb=_binary_grid(emb_shape, grad=True),
+            s1=_binary_grid((channels, rank), grad=True),
+            s2=_binary_grid((rank, channels), grad=True),
+            s0=_binary_grid((channels,), grad=True),
+        )
+    if mode in ("all", "rosa", "negative"):
+        ids = (-7, 3, 3, -1, 2, 1) if mode != "negative" else (-7, -2, -2, -1, -3, -4)
+        options.update(
+            rosa_emb=_binary_grid((vocab, rosa_dim), grad=True),
+            rosa_proj=_binary_grid((channels, rosa_dim), grad=True),
+        )
+        options["rosa_tokens"] = torch.tensor(ids, dtype=dtype, device="cuda").view(leading)
+    if mode == "all":
+        options["residual"] = _binary_grid(shape, grad=True)
+    return options
+
+
+@pytest.mark.parametrize(
+    ("shape", "mode", "dtype", "matrix", "partial"),
+    (
+        pytest.param((2, 3, 64), "all", torch.int64, False, False, marks=(pytest.mark.memcheck, pytest.mark.racecheck)),
+        ((6, 64), "all", torch.int32, True, True),
+        ((6, 64), "deepembed", torch.int32, True, False),
+        ((2, 3, 64), "rosa", torch.int32, False, False),
+        ((6, 64), "negative", torch.int64, False, False),
+        ((6, 64), "shared", torch.int32, False, False),
+        ((2, 3, 64), "identity", torch.int64, False, False),
+    ),
+)
+def test_pretrain_cmix_deepembed_rosa_epilogue_matches_reference(shape, mode, dtype, matrix, partial):
+    torch.manual_seed(707)
+    routed = _binary_grid(shape, grad=True)
+    inputs = _epilogue_inputs(shape, mode, dtype, matrix)
+    if partial:
+        def offset_view(tensor):
+            storage = tensor.new_empty(tensor.numel() + 1)
+            return storage[1:].view_as(tensor).copy_(tensor.detach()).requires_grad_(tensor.requires_grad)
+
+        routed = offset_view(routed)
+        inputs = {name: offset_view(tensor) for name, tensor in inputs.items()}
+        for name in ("s2", "s_emb", "rosa_emb"):
+            inputs[name].requires_grad_(False)
+        routed.requires_grad_(False)
+    leaves = tuple(t for t in (routed, *inputs.values()) if t.requires_grad)
+    expected = _epilogue_reference(routed, **inputs)
+    dy = _binary_grid(shape, step=1 / 4)
+    expected_grads = torch.autograd.grad(expected, leaves, dy)
+    calls = (pretrain_cmix_deepembed_rosa_epilogue_bf16,)
+    if partial or mode == "rosa":
+        calls += (torch.compile(pretrain_cmix_deepembed_rosa_epilogue_bf16, fullgraph=True),)
+    for call in calls:
+        actual = call(routed, **inputs)
+        if mode == "identity":
+            assert actual.data_ptr() != routed.data_ptr()
+        assert torch.equal(actual, expected)
+        for got, want in zip(torch.autograd.grad(actual, leaves, dy), expected_grads, strict=True):
+            assert torch.equal(got, want)
+
+
+def test_pretrain_cmix_deepembed_rosa_epilogue_checks_optional_groups_and_shapes():
+    shape = (2, 3, 64)
+    routed = _binary_grid(shape)
+    inputs = _epilogue_inputs(shape, "all", torch.int32, False)
+    for missing in ("input_ids", "s2", "rosa_proj"):
+        with pytest.raises(ValueError):
+            pretrain_cmix_deepembed_rosa_epilogue_bf16(
+                routed, **{name: value for name, value in inputs.items() if name != missing},
+            )
+    for name in ("input_ids", "rosa_tokens"):
+        with pytest.raises(ValueError):
+            pretrain_cmix_deepembed_rosa_epilogue_bf16(routed, **{**inputs, name: inputs[name].flatten()})
+
+
+def test_pretrain_cmix_deepembed_rosa_epilogue_saves_only_low_rank_activations():
+    n, channels, rank, rosa_dim, vocab = 1024, 4096, 16, 128, 256
+    shape = (n, channels)
+    routed = _leaf(shape, 0.05)
+    ids = torch.arange(n, device="cuda", dtype=torch.int32)
+    inputs = dict(
+        shared_out=_leaf(shape, 0.05), normed=_leaf(shape, 0.05),
+        input_ids=ids % vocab, s_emb=_leaf((vocab, rank * rank), 0.05),
+        s1=_leaf((channels, rank), 0.05), s2=_leaf((rank, channels), 0.05), s0=_leaf((channels,), 0.05),
+        rosa_emb=_leaf((vocab, rosa_dim), 0.05), rosa_proj=_leaf((channels, rosa_dim), 0.05),
+        residual=_leaf(shape, 0.05),
+    )
+    inputs["rosa_tokens"] = ids % vocab - 1
+    caller_storages = {t.untyped_storage().data_ptr() for t in (routed, *inputs.values())}
+
+    def measure(call):
+        with torch.no_grad():
+            call()
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        baseline = torch.cuda.memory_allocated()
+        saved = {}
+
+        def pack(tensor):
+            storage = tensor.untyped_storage()
+            if storage.data_ptr() not in caller_storages:
+                saved[storage.data_ptr()] = storage.nbytes()
+            return tensor.detach()
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+            output = call()
+        torch.cuda.synchronize()
+        assert output.requires_grad
+        return sum(saved.values()), torch.cuda.max_memory_allocated() - baseline
+
+    eager_saved, eager_peak = measure(lambda: _epilogue_reference(routed, fp32=False, **inputs))
+    fused_saved, fused_peak = measure(lambda: pretrain_cmix_deepembed_rosa_epilogue_bf16(routed, **inputs))
+    assert fused_saved <= 2 * n * rank * routed.element_size() < eager_saved
+    assert fused_peak < eager_peak

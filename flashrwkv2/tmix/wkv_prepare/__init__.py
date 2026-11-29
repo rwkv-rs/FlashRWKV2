@@ -96,4 +96,88 @@ def pretrain_tmix_wkv_prepare_bf16(
     )
 
 
-__all__ = ["infer_tmix_wkv_prepare_forward_varlen", "pretrain_tmix_wkv_prepare_bf16"]
+def pretrain_tmix_wkv_prepare_controls_bf16(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    x_w: torch.Tensor,
+    x_a: torch.Tensor,
+    x_g: torch.Tensor,
+    w0: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    a0: torch.Tensor,
+    a1: torch.Tensor,
+    a2: torch.Tensor,
+    g1: torch.Tensor,
+    g2: torch.Tensor,
+    k_k: torch.Tensor,
+    k_a: torch.Tensor,
+    *,
+    x_v: torch.Tensor | None = None,
+    v_first: torch.Tensor | None = None,
+    v0: torch.Tensor | None = None,
+    v1: torch.Tensor | None = None,
+    v2: torch.Tensor | None = None,
+    head_size: int = 64,
+) -> tuple[torch.Tensor, ...]:
+    """Prepare WKV7 controls from external K/V projections and training ``[in,out]`` weights.
+
+    Returns ``(decay_logits, key, value, recurrent_a, recurrent_b, gate, v_first)``.
+    Later layers pass the first-layer value with shifted ``x_v`` and all VRes weights.
+    """
+    if v_first is None:
+        if any(t is not None for t in (v0, v1, v2)):
+            raise ValueError("v0, v1, and v2 require v_first")
+    elif any(t is None for t in (x_v, v0, v1, v2)):
+        raise ValueError("x_v, v0, v1, and v2 are required with v_first")
+
+    activations = (key, value, x_w, x_a, x_g)
+    activations += tuple(t for t in (x_v, v_first) if t is not None)
+    if (
+        key.ndim not in (2, 3)
+        or key.numel() == 0
+        or any(t.shape != key.shape for t in activations)
+    ):
+        raise ValueError("WKV controls require matching nonempty [B,T,C] or [N,C] activations")
+    channels = key.shape[-1]
+    if not isinstance(head_size, int) or head_size not in (64, 128, 256) or channels % head_size:
+        raise ValueError("head_size must be 64, 128, or 256 and divide C")
+
+    pairs = (("w", w1, w2), ("a", a1, a2), ("g", g1, g2))
+    vectors = (w0, a0, k_k, k_a)
+    if v_first is not None:
+        pairs += (("v", v1, v2),)
+        vectors += (v0,)
+    for name, first, second in pairs:
+        if (
+            first.ndim != 2
+            or first.shape[0] != channels
+            or first.shape[1] == 0
+            or second.shape != (first.shape[1], channels)
+        ):
+            raise ValueError(f"{name} lowrank weights must have shapes [C,R] and [R,C]")
+    if any(t.shape != (channels,) for t in vectors):
+        raise ValueError("WKV control biases and scales must have shape [C]")
+    matrices = tuple(t for _, first, second in pairs for t in (first, second))
+    if any(
+        t.dtype != torch.bfloat16 or t.device != key.device or not t.is_cuda
+        for t in (*activations, *vectors, *matrices)
+    ):
+        raise ValueError("WKV controls require CUDA bfloat16 tensors on one device")
+    if any(not t.is_contiguous() for t in (*activations, *vectors)):
+        raise ValueError("WKV control activations, biases, and scales must be contiguous")
+
+    from .tilelang import prepare_controls
+
+    return prepare_controls(
+        key, value, x_w, x_a, x_g, w1.t(), w2.t(), a1.t(), a2.t(), g1.t(), g2.t(),
+        w0=w0, a0=a0, k_k=k_k, k_a=k_a, x_v=x_v, v_first=v_first, v0=v0,
+        v1=None if v1 is None else v1.t(), v2=None if v2 is None else v2.t(), head_size=head_size,
+    )
+
+
+__all__ = [
+    "infer_tmix_wkv_prepare_forward_varlen",
+    "pretrain_tmix_wkv_prepare_bf16",
+    "pretrain_tmix_wkv_prepare_controls_bf16",
+]

@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 import torch
-from _timing import measure_cuda
+from _timing import measure_cuda, measure_training_cuda
 
 import flashrwkv2
 from flashrwkv2.cmix import (
@@ -28,6 +28,83 @@ def _torch_linear(x, weight, a=None, b=None):
             output.float() + features.float() @ b.bfloat16().float().t()
         ).bfloat16()
     return output
+
+
+def benchmark_rwkv7s(args):
+    from flashrwkv2.cmix import (
+        pretrain_cmix_deepembed_rosa_epilogue_bf16,
+        pretrain_cmix_tokenshift_bf16,
+    )
+
+    torch.manual_seed(args.seed)
+    rows, channels = args.batch * args.seqlen, args.channels
+    settings = {}
+    metadata = ()
+
+    def random(*shape):
+        return (torch.randn(shape, device="cuda") * 0.02).bfloat16().requires_grad_()
+
+    if args.operator == "pretrain-tokenshift":
+        x = random(args.batch, args.seqlen, channels)
+        mix, initial = random(channels), random(args.batch, channels)
+        inputs = (x, mix, initial)
+        upstream = (torch.randn_like(x), torch.randn_like(initial))
+
+        def fused():
+            return pretrain_cmix_tokenshift_bf16(
+                x, mix, initial_shift=initial, return_final_state=True,
+            )
+
+        def eager():
+            previous = torch.cat((initial[:, None], x[:, :-1]), dim=1)
+            mixed = (x.float() + (previous.float() - x.float()) * mix.float()).bfloat16()
+            return mixed, x[:, -1].contiguous()
+
+        name = "pretrain_cmix_tokenshift_bf16"
+    else:
+        rank, rosa_dim, vocab = 16, 128, 65536
+        settings = {"deep_embed_dim": rank, "rosa_dim": rosa_dim, "vocab_size": vocab}
+        routed, shared, normed, res = [random(rows, channels) for _ in range(4)]
+        s_emb, s1, s2, s0 = (
+            random(vocab, rank * rank), random(channels, rank),
+            random(rank, channels), random(channels),
+        )
+        rosa_emb, rosa_proj = random(vocab, rosa_dim), random(channels, rosa_dim)
+        ids = torch.randint(vocab, (rows,), device="cuda")
+        rosa_ids = torch.randint(vocab, (rows,), device="cuda")
+        rosa_ids[::4] = -1
+        metadata = (ids, rosa_ids)
+        inputs = (routed, shared, normed, res, s_emb, s1, s2, s0, rosa_emb, rosa_proj)
+        upstream = torch.randn_like(routed)
+
+        def fused():
+            return pretrain_cmix_deepembed_rosa_epilogue_bf16(
+                routed, shared, normed=normed, input_ids=ids,
+                s_emb=s_emb, s1=s1, s2=s2, s0=s0,
+                rosa_tokens=rosa_ids, rosa_emb=rosa_emb, rosa_proj=rosa_proj,
+                residual=res,
+            )
+
+        def eager():
+            matrices = torch.nn.functional.embedding(ids, s_emb).view(rows, rank, rank)
+            ss = torch.bmm((normed @ s1).unsqueeze(1), matrices).squeeze(1)
+            out = (routed + shared) * (ss @ s2 + s0)
+            rosa_hidden = torch.nn.functional.embedding(rosa_ids.clamp_min(0), rosa_emb)
+            out = out + (rosa_hidden @ rosa_proj.t()) * (rosa_ids >= 0).unsqueeze(-1)
+            return out + res
+
+        name = "pretrain_cmix_deepembed_rosa_epilogue_bf16"
+
+    return {
+        "operator": name,
+        "gpu": torch.cuda.get_device_name(),
+        "tokens": rows,
+        "channels": channels,
+        "seed": args.seed,
+        **settings,
+        "tilelang": measure_training_cuda(fused, inputs, upstream, timing_mode=args.timing_mode, metadata=metadata),
+        "torch": measure_training_cuda(eager, inputs, upstream, timing_mode=args.timing_mode, metadata=metadata),
+    }
 
 
 def benchmark(args):
@@ -321,7 +398,7 @@ def main():
     )
     parser.add_argument(
         "--operator",
-        choices=("infer", "pretrain", "stateful", "torch"),
+        choices=("infer", "pretrain", "stateful", "torch", "pretrain-tokenshift", "pretrain-deepembed-rosa"),
         default="infer",
     )
     parser.add_argument("--backward", action="store_true")
@@ -341,8 +418,16 @@ def main():
         help="emit JSONL over model widths and decode/prefill batches",
     )
     args = parser.parse_args()
+    rwkv7s = args.operator in ("pretrain-tokenshift", "pretrain-deepembed-rosa")
+    if rwkv7s and (
+        args.implementation != "tilelang" or args.tune or args.adapter_rank or args.sweep
+    ):
+        parser.error("the RWKV-7S operators benchmark training against eager PyTorch")
     if args.timing_mode == "graph":
         torch.cuda.set_stream(torch.cuda.Stream())
+    if rwkv7s:
+        print(json.dumps(benchmark_rwkv7s(args)))
+        return
     cases = [(args.batch, args.seqlen, args.channels)]
     if args.sweep:
         cases = [

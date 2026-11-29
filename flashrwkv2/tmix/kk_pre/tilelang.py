@@ -7,6 +7,7 @@ import torch
 
 from ..._internal.elementwise import sum_partials
 from ..._internal.execution import _AutogradContext
+from ..._internal.linear import _aligned
 
 
 @tilelang.jit(pass_configs={"tl.enable_fast_math": False})
@@ -135,10 +136,10 @@ class _Prepare(torch.autograd.Function):
             dtype=torch.float32,
         )
         _prepare_kernel(rows.shape[1], head_size)(
-            rows,
-            key_scale,
-            rate.view_as(rows),
-            rate_scale,
+            _aligned(rows),
+            _aligned(key_scale),
+            _aligned(rate.view_as(rows)),
+            _aligned(rate_scale),
             *outputs,
             inverse,
         )
@@ -161,14 +162,14 @@ class _Prepare(torch.autograd.Function):
             for needed in (need_ks, need_ka)
         ]
         _backward_kernel(rows.shape[1], ctx.head_size, need_ks, need_ka)(
-            rows,
-            key_scale,
-            rate.view_as(rows),
-            rate_scale,
+            _aligned(rows),
+            _aligned(key_scale),
+            _aligned(rate.view_as(rows)),
+            _aligned(rate_scale),
             inverse,
-            grad_key.contiguous().view_as(rows),
-            grad_a.contiguous().view_as(rows),
-            grad_b.contiguous().view_as(rows),
+            _aligned(grad_key.contiguous().view_as(rows)),
+            _aligned(grad_a.contiguous().view_as(rows)),
+            _aligned(grad_b.contiguous().view_as(rows)),
             dk,
             da,
             *partials,

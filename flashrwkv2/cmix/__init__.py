@@ -126,4 +126,96 @@ def pretrain_cmix_bf16(
     return (output, final) if return_final_state else output
 
 
-__all__ = ["infer_cmix_forward_varlen", "pretrain_cmix_bf16"]
+def pretrain_cmix_tokenshift_bf16(
+    x: torch.Tensor,
+    x_k: torch.Tensor,
+    *,
+    initial_shift: torch.Tensor | None = None,
+    cu_seqlens: torch.Tensor | None = None,
+    return_final_state: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Differentiable one-way TokenShift on dense ``[B,T,C]`` or packed ``[N,C]`` rows."""
+    from ..tmix.tokenshift.tilelang import tokenshift
+
+    packed = cu_seqlens is not None
+    if packed:
+        rows = x
+    else:
+        if x.ndim != 3:
+            raise ValueError("CMix TokenShift without cu_seqlens requires x [B,T,C]")
+        batch, length, channels = x.shape
+        cu_seqlens = torch.arange(batch + 1, device=x.device, dtype=torch.int32) * length
+        rows = x.view(batch * length, channels)
+    (mixed,), final = tokenshift(rows, (x_k,), cu_seqlens, initial_shift, _check_cu=packed)
+    mixed = mixed.view_as(x)
+    return (mixed, final) if return_final_state else mixed
+
+
+def pretrain_cmix_deepembed_rosa_epilogue_bf16(
+    routed_out: torch.Tensor,
+    shared_out: torch.Tensor | None = None,
+    *,
+    normed: torch.Tensor | None = None,
+    input_ids: torch.Tensor | None = None,
+    s_emb: torch.Tensor | None = None,
+    s1: torch.Tensor | None = None,
+    s2: torch.Tensor | None = None,
+    s0: torch.Tensor | None = None,
+    rosa_tokens: torch.Tensor | None = None,
+    rosa_emb: torch.Tensor | None = None,
+    rosa_proj: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply the RWKV-7S CMix training epilogue with BF16 rounding at each model boundary."""
+    shape = routed_out.shape
+    if routed_out.ndim not in (2, 3) or shape[-1] == 0:
+        raise ValueError("routed_out must have shape [B,T,C] or [N,C] with positive C")
+    for tensor in (routed_out, shared_out, normed, residual):
+        if tensor is not None and (tensor.shape != shape or not tensor.is_contiguous()):
+            raise ValueError("CMix epilogue activations must be contiguous and match routed_out")
+    for tensor in (routed_out, shared_out, normed, s_emb, s1, s2, s0, rosa_emb, rosa_proj, residual):
+        if tensor is not None and (
+            tensor.device != routed_out.device or not tensor.is_cuda or tensor.dtype != torch.bfloat16
+        ):
+            raise ValueError("CMix epilogue activations and parameters must share a CUDA device and be bfloat16")
+    for ids in (input_ids, rosa_tokens):
+        if ids is not None and (
+            ids.shape != shape[:-1] or ids.device != routed_out.device or ids.dtype not in (torch.int32, torch.int64)
+        ):
+            raise ValueError("CMix epilogue token IDs must be int32 or int64 and match the leading shape and device")
+
+    channels = shape[-1]
+    deep = (normed, input_ids, s_emb, s1, s2, s0)
+    if any(t is not None for t in deep):
+        if any(t is None for t in deep):
+            raise ValueError("DeepEmbed requires normed, input_ids, s_emb, s1, s2, and s0 together")
+        if s1.ndim != 2 or s1.shape[0] != channels or s1.shape[1] == 0:
+            raise ValueError("DeepEmbed s1 must have shape [C,R] with positive R")
+        rank = s1.shape[1]
+        if (
+            s2.shape != (rank, channels)
+            or s0.shape != (channels,)
+            or s_emb.shape[1:] not in ((rank * rank,), (rank, rank))
+            or s_emb.shape[0] == 0
+        ):
+            raise ValueError("DeepEmbed requires s_emb [V,R*R] or [V,R,R], s2 [R,C], and s0 [C]")
+    rosa = (rosa_tokens, rosa_emb, rosa_proj)
+    if any(t is not None for t in rosa):
+        if any(t is None for t in rosa):
+            raise ValueError("ROSA requires rosa_tokens, rosa_emb, and rosa_proj together")
+        if rosa_emb.ndim != 2 or rosa_emb.numel() == 0 or rosa_proj.shape != (channels, rosa_emb.shape[1]):
+            raise ValueError("ROSA requires rosa_emb [V,D] and rosa_proj [C,D] with positive V and D")
+    if shared_out is None and normed is None and rosa_tokens is None and residual is None:
+        return routed_out.clone()
+
+    from .tilelang import deepembed_rosa_epilogue
+
+    return deepembed_rosa_epilogue(routed_out, shared_out, *deep, *rosa, residual)
+
+
+__all__ = [
+    "infer_cmix_forward_varlen",
+    "pretrain_cmix_bf16",
+    "pretrain_cmix_deepembed_rosa_epilogue_bf16",
+    "pretrain_cmix_tokenshift_bf16",
+]

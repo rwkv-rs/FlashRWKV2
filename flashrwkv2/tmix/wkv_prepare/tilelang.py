@@ -94,6 +94,17 @@ def prepare(
             dense_inputs, dense_weights, adapters, projected, strict=True
         )
     )
+    return r, *prepare_controls(
+        key, value, x_w, x_a, x_g, w1, w2, a1, a2, g1, g2,
+        w0=w0, a0=a0, k_k=k_k, k_a=k_a, x_v=x_v, v_first=v_first, v0=v0, v1=v1, v2=v2,
+        head_size=head_size,
+    )
+
+
+def prepare_controls(
+    key, value, x_w, x_a, x_g, w1, w2, a1, a2, g1, g2,
+    *, w0, a0, k_k, k_a, x_v, v_first, v0, v1, v2, head_size,
+):
     inputs, first_weights = (x_w, x_a, x_g), (w1, a1, g1)
     second_weights = (w2, a2, g2)
     kinds, biases = (_ACT_TANH, _ACT_IDENTITY, _ACT_SIGMOID), (w0, a0, None)
@@ -116,7 +127,7 @@ def prepare(
     else:
         value = vres(value, v_first, v0, values[3])
     key, recurrent_a, recurrent_b = prepare_key(key, k_k, rate, k_a, head_size)
-    return r, decay, key, value, recurrent_a, recurrent_b, gate, v_first
+    return decay, key, value, recurrent_a, recurrent_b, gate, v_first
 
 
 @T.macro
@@ -626,7 +637,7 @@ class _GroupedLinear(torch.autograd.Function):
                     need_bias,
                 )(
                     activation_input,
-                    x.new_empty(0) if bias is None else bias,
+                    x.new_empty(0) if bias is None else _aligned(bias),
                     dy,
                     dlinear,
                     partial,
@@ -641,10 +652,13 @@ class _GroupedLinear(torch.autograd.Function):
             if not grouped_weight_vjp and need_weight:
                 dws[i] = _forward(dy.t().contiguous(), x.t(), None, weight.dtype, dynamic_k=True)
         if grouped_input_vjp:
-            dxs = _run_groups(tuple(dys), grouped_weights, identity_kinds, no_bias)[0]
+            dxs = _run_groups(
+                tuple(dys), tuple(_aligned(weight) for weight in grouped_weights),
+                identity_kinds, no_bias,
+            )[0]
         if grouped_weight_vjp:
             dws = _run_groups(
-                tuple(dy.t().contiguous() for dy in dys), tuple(x.t() for x in xs),
+                tuple(dy.t().contiguous() for dy in dys), tuple(_aligned(x.t()) for x in xs),
                 identity_kinds, no_bias, dynamic_k=True,
             )[0]
         return None, *dxs, *dws, *dbs

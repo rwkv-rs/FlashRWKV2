@@ -8,6 +8,7 @@ import torch
 from flashrwkv2.tmix.wkv_prepare import (
     infer_tmix_wkv_prepare_forward_varlen,
     pretrain_tmix_wkv_prepare_bf16,
+    pretrain_tmix_wkv_prepare_controls_bf16,
 )
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -480,3 +481,90 @@ def test_grouped_vjp_eligibility_preserves_partial_gradients(monkeypatch, mode):
             assert (a is None) == (b is None)
             if b is not None:
                 assert torch.equal(a, b)
+
+
+@cuda
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    ("shape", "head_size", "later_layer", "partial"),
+    (
+        pytest.param((2, 3, 256), 64, True, False, marks=(pytest.mark.memcheck, pytest.mark.racecheck)),
+        ((2, 3, 256), 128, False, False),
+        ((6, 256), 128, False, False),
+        ((6, 256), 256, True, True),
+    ),
+)
+def test_pretrain_wkv_prepare_controls_matches_fused_projection(shape, head_size, later_layer, partial):
+    from flashrwkv2._internal.linear import linear
+
+    torch.manual_seed(182 + head_size)
+    shifted, dense, rank_in, rank_out, vectors, first = _inputs(6, 256, 16, later_layer)
+    xr, xw, xk, xv, xa, xg = (x.view(shape) for x in shifted)
+    wr, wk, wv = dense
+    w1, a1, g1, v1 = (w.t().contiguous() for w in rank_in)
+    w2, a2, g2, v2 = (w.t().contiguous() for w in rank_out)
+    v0, kk, a0, ka = vectors
+    w0 = torch.full_like(v0, -0.125)
+    controls = (w0, w1, w2, a0, a1, a2, g1, g2, kk, ka)
+    options = {"head_size": head_size}
+    leaves = [xw, xk, xv, xa, xg, wk, wv, *controls]
+    if later_layer:
+        first = first.view(shape)
+        options.update(v_first=first, v0=v0, v1=v1, v2=v2)
+        leaves.extend((first, v0, v1, v2))
+    if partial:
+        leaves = [xw, xk, xg, w2, kk, first, v1]
+    for t in leaves:
+        t.requires_grad_()
+
+    def decoupled_operands():
+        inputs = (linear(xk, wk), linear(xv, wv), xw, xa, xg, *controls)
+        kwargs = dict(options, x_v=xv if later_layer else None)
+        if later_layer:
+            def offset_view(tensor):
+                return torch.nn.functional.pad(tensor.flatten(), (1, 0))[1:].view_as(tensor)
+
+            inputs = tuple(offset_view(t) for t in inputs)
+            kwargs = {name: offset_view(t) if isinstance(t, torch.Tensor) else t for name, t in kwargs.items()}
+        return inputs, kwargs
+
+    expected = pretrain_tmix_wkv_prepare_bf16(
+        xr, xw, xk, xv, xa, xg, wr, wk, wv, *controls, **options,
+    )[1:]
+    upstream = tuple(torch.randn_like(output) for output in expected)
+    expected_grad = torch.autograd.grad(expected, leaves, upstream)
+
+    operands, kwargs = decoupled_operands()
+    actual = pretrain_tmix_wkv_prepare_controls_bf16(*operands, **kwargs)
+    if not later_layer:
+        assert actual[-1] is operands[1]
+    for got, want in zip(actual, expected, strict=True):
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    for got, want in zip(torch.autograd.grad(actual, leaves, upstream), expected_grad, strict=True):
+        torch.testing.assert_close(got, want, atol=2e-5, rtol=0.008)
+
+    if partial or (len(shape) == 3 and not later_layer):
+        compiled = torch.compile(pretrain_tmix_wkv_prepare_controls_bf16, fullgraph=True)
+        operands, kwargs = decoupled_operands()
+        output = compiled(*operands, **kwargs)
+        for got, want in zip(output, expected, strict=True):
+            assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+        for got, want in zip(torch.autograd.grad(output, leaves, upstream), expected_grad, strict=True):
+            torch.testing.assert_close(got, want, atol=2e-5, rtol=0.008)
+
+
+@cuda
+@pytest.mark.cuda
+def test_pretrain_wkv_prepare_controls_rejects_incomplete_or_mismatched_vres():
+    rows = torch.zeros((2, 64), device="cuda", dtype=torch.bfloat16)
+    bias, down, up = rows[0], rows.new_zeros((64, 16)), rows.new_zeros((16, 64))
+    args = (rows, rows, rows, rows, rows, bias, down, up, bias, down, up, down, up, bias, bias)
+    options = {"v_first": rows, "x_v": rows, "v0": bias, "v1": down, "v2": up}
+    for name in ("x_v", "v0", "v1", "v2"):
+        with pytest.raises(ValueError, match=name):
+            pretrain_tmix_wkv_prepare_controls_bf16(*args, **{**options, name: None})
+    for name in options:
+        with pytest.raises(ValueError):
+            pretrain_tmix_wkv_prepare_controls_bf16(*args, **{**options, name: options[name][:-1]})
+    with pytest.raises(ValueError, match="v_first"):
+        pretrain_tmix_wkv_prepare_controls_bf16(*args, v0=bias)
