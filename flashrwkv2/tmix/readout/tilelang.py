@@ -406,10 +406,10 @@ def _readout_args(x, r, k, v, r_k, ln_weight, ln_bias, gate, head_size, eps):
 
 
 def readout_fp8(
-    x, r, k, v, r_k, ln_weight, ln_bias, gate, weight, weight_scale, head_size, w8a16_max_tokens,
+    x, r, k, v, r_k, ln_weight, ln_bias, gate, weight, weight_scale, head_size, w8a16,
     lora_a, lora_b, lora_scale, use_nora,
 ):
-    from ..._internal.fp8 import use_w8a16, validate_weight, w8a8_linear, w8a16_linear
+    from ..._internal.fp8 import validate_weight, w8a8_linear, w8a16_linear
     from ..._internal.linear import adapter_linear, check_adapter_parameters
 
     eps = 64e-5
@@ -417,7 +417,7 @@ def readout_fp8(
     rows, channels = x.shape
     validate_weight(weight, weight_scale, x, "output_weight")
     lora_scale = check_adapter_parameters(lora_a, lora_b, lora_scale, weight, x.device)
-    if use_w8a16(rows, w8a16_max_tokens):
+    if w8a16:
         prelinear = _run_readout(args, head_size, eps)
         base = w8a16_linear(prelinear, weight, weight_scale)
     else:

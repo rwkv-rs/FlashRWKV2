@@ -106,12 +106,11 @@ def prepare(
 
 
 def prepare_fp8(
-    x_r, x_w, x_k, x_v, x_a, x_g, weights, weight_scales, w1, w2, a1, a2, g1, g2, w8a16_max_tokens,
-    *, k_k, a0, k_a, v_first, v0, v1, v2, head_size, adapters,
+    x_r, x_w, x_k, x_v, x_a, x_g, weights, weight_scales, w1, w2, a1, a2, g1, g2,
+    *, k_k, a0, k_a, v_first, v0, v1, v2, head_size, w8a16, adapters,
 ):
     from ..._internal.fp8 import (
         quantize_rows,
-        use_w8a16,
         validate_weight,
         w8a8_linear,
         w8a16_grouped_linear,
@@ -137,7 +136,7 @@ def prepare_fp8(
     )
 
     dense_inputs = (x_r, x_k, x_v)
-    if use_w8a16(rows, w8a16_max_tokens):
+    if w8a16:
         projected = w8a16_grouped_linear(dense_inputs, weights, weight_scales)
     else:
         quantized = quantize_rows(*dense_inputs, pad_rows=True)

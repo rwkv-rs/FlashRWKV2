@@ -32,17 +32,22 @@ def _readout_prelinear_reference(wkv, r, k, v, r_k, ln_weight, ln_bias, gate, he
 
 
 @pytest.mark.parametrize(
-    ("rows", "head_size", "error"),
-    [(0, 64, "nonempty"), (1, 32, "head_size"), (37, 64, "readout x must be CUDA")],
+    ("mode", "rows", "head_size", "error"),
+    [
+        ("w8a16", 0, 64, "nonempty"),
+        ("w8a16", 1, 32, "head_size"),
+        ("w8a8", 37, 64, "readout x must be CUDA"),
+    ],
 )
-def test_readout_fp8_validates_inputs_before_projection(rows, head_size, error):
-    from flashrwkv2 import infer_tmix_readout_fp8_varlen
+def test_readout_fp8_validates_inputs_before_projection(mode, rows, head_size, error):
+    from flashrwkv2 import infer_tmix_readout_w8a8_varlen, infer_tmix_readout_w8a16_varlen
 
+    operator = infer_tmix_readout_w8a16_varlen if mode == "w8a16" else infer_tmix_readout_w8a8_varlen
     x = torch.empty(rows, 64, dtype=torch.bfloat16)
     vector = torch.empty(64, dtype=torch.bfloat16)
     invalid_weight = torch.empty(0)
     with pytest.raises(ValueError, match=error):
-        infer_tmix_readout_fp8_varlen(
+        operator(
             x, x, x, x, vector, vector, vector, x, invalid_weight, invalid_weight,
             head_size=head_size,
         )
@@ -93,17 +98,18 @@ def test_readout_inference_matches_reference(head_size: int, wkv_dtype: torch.dt
 @pytest.mark.cuda
 @pytest.mark.cuda_graph
 @pytest.mark.parametrize(
-    ("rows", "head_size", "wkv_dtype", "scale_shape", "adapter"),
+    ("mode", "rows", "head_size", "wkv_dtype", "scale_shape", "adapter"),
     (
-        (1, 64, torch.bfloat16, "channel", None),
-        (16, 128, torch.float32, "scalar", "lora"),
-        (37, 256, torch.float32, "channel", "nora"),
-        (64, 64, torch.bfloat16, "vector", "lora"),
+        ("w8a16", 1, 64, torch.bfloat16, "channel", None),
+        ("w8a16", 16, 128, torch.float32, "scalar", "lora"),
+        ("w8a8", 37, 256, torch.float32, "channel", "nora"),
+        ("w8a8", 64, 64, torch.bfloat16, "vector", "lora"),
     ),
 )
-def test_readout_fp8_reference_and_graph(rows, head_size, wkv_dtype, scale_shape, adapter):
-    from flashrwkv2 import infer_tmix_readout_fp8_varlen
+def test_readout_fp8_reference_and_graph(mode, rows, head_size, wkv_dtype, scale_shape, adapter):
+    from flashrwkv2 import infer_tmix_readout_w8a8_varlen, infer_tmix_readout_w8a16_varlen
 
+    operator = infer_tmix_readout_w8a16_varlen if mode == "w8a16" else infer_tmix_readout_w8a8_varlen
     torch.manual_seed(20261201 + rows)
     heads = 3
     channels = heads * head_size
@@ -115,7 +121,7 @@ def test_readout_fp8_reference_and_graph(rows, head_size, wkv_dtype, scale_shape
     if wkv_dtype == torch.float32:
         wkv.mul_(100_000)
     r, k, v, gate = (bf16(rows, channels, scale=0.2) for _ in range(4))
-    if rows > 32:
+    if mode == "w8a8":
         gate[0].zero_()
     r_k = bf16(heads, head_size)
     ln_weight, ln_bias = (bf16(channels) for _ in range(2))
@@ -135,14 +141,14 @@ def test_readout_fp8_reference_and_graph(rows, head_size, wkv_dtype, scale_shape
         options.update(output_lora_a=a, output_lora_b=b, output_lora_scale=0.5, output_use_nora=adapter == "nora")
 
     def run():
-        return infer_tmix_readout_fp8_varlen(
+        return operator(
             wkv, r, k, v, r_k, ln_weight, ln_bias, gate, weight, scale,
             head_size=head_size, **options,
         )
 
     hidden = _readout_prelinear_reference(wkv, r, k, v, r_k, ln_weight, ln_bias, gate, head_size).bfloat16()
     base_hidden = hidden.float()
-    if rows <= 32:
+    if mode == "w8a16":
         expected = ((base_hidden @ weight.float().t()) * scale).bfloat16()
     else:
         a_scale = base_hidden.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12) / 448.0
@@ -158,7 +164,7 @@ def test_readout_fp8_reference_and_graph(rows, head_size, wkv_dtype, scale_shape
     assert actual.shape == (rows, channels)
     assert actual.dtype == torch.bfloat16
     assert_relative_rmse(actual, expected, tolerance=0.0005 if rows == 1 else 0.012)
-    if rows in (1, 37):
+    if (mode, rows) in (("w8a16", 1), ("w8a8", 37)):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             captured = run()

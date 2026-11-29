@@ -20,7 +20,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--tokens", type=int, default=1)
     parser.add_argument("--channels", type=int, default=4096)
-    parser.add_argument("--operator", choices=("infer", "infer-fp8", "pretrain"), default="infer")
+    parser.add_argument("--operator", choices=("infer", "infer-w8a16", "infer-w8a8", "pretrain"), default="infer")
     parser.add_argument("--backward", action="store_true")
     parser.add_argument("--adapter-rank", type=int, default=0)
     parser.add_argument("--tune", action="store_true")
@@ -43,8 +43,8 @@ def main() -> None:
         raise ValueError("adapter-rank requires the pretrain operator")
     if args.operator != "pretrain" and args.backward:
         raise ValueError("the inference readout does not support backward")
-    if args.operator == "infer-fp8" and (not tilelang or args.tune):
-        raise ValueError("infer-fp8 requires TileLang and uses fixed kernel configurations")
+    if args.operator in ("infer-w8a16", "infer-w8a8") and (not tilelang or args.tune):
+        raise ValueError(f"{args.operator} requires TileLang and uses fixed kernel configurations")
 
     if args.operator != "pretrain":
         dtype = torch.bfloat16 if tilelang else torch.float16
@@ -62,14 +62,22 @@ def main() -> None:
         tune_inputs = (*packed[:4], *affine, packed[4])
         projection = {"output_weight": output_weight}
 
-        if args.operator == "infer-fp8":
-            from flashrwkv2.tmix.readout import infer_tmix_readout_fp8_varlen
+        if args.operator in ("infer-w8a16", "infer-w8a8"):
+            from flashrwkv2.tmix.readout import (
+                infer_tmix_readout_w8a8_varlen,
+                infer_tmix_readout_w8a16_varlen,
+            )
 
+            fp8_operator = (
+                infer_tmix_readout_w8a16_varlen
+                if args.operator == "infer-w8a16"
+                else infer_tmix_readout_w8a8_varlen
+            )
             output_scale = output_weight.float().abs().amax(dim=1).clamp_min(1e-12) / 448.0
             fp8_weight = (output_weight.float() / output_scale[:, None]).clamp(-448, 448).to(torch.float8_e4m3fn)
 
             def run() -> torch.Tensor:
-                return infer_tmix_readout_fp8_varlen(*tune_inputs, fp8_weight, output_scale)
+                return fp8_operator(*tune_inputs, fp8_weight, output_scale)
         else:
             def run() -> torch.Tensor:
                 return infer_tmix_readout_forward_varlen(

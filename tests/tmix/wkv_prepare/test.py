@@ -327,23 +327,24 @@ def test_wkv_prepare_projection_lora_matches_reference_and_fails_closed():
 @pytest.mark.cuda
 @pytest.mark.cuda_graph
 @pytest.mark.parametrize(
-    ("rows", "scale_shape", "head_size", "later_layer", "adapter", "threshold"),
+    ("mode", "rows", "scale_shape", "head_size", "later_layer", "adapter"),
     (
-        (1, "channel", 64, False, None, 32),
-        (16, "scalar", 128, True, "lora", 32),
-        (37, "channel", 64, True, "nora", 32),
-        (37, "vector", 256, False, None, 64),
-        (64, "scalar", 128, False, "lora", 32),
+        ("w8a16", 1, "channel", 64, False, None),
+        ("w8a16", 16, "scalar", 128, True, "lora"),
+        ("w8a16", 37, "vector", 256, False, None),
+        ("w8a8", 37, "channel", 64, True, "nora"),
+        ("w8a8", 64, "scalar", 128, False, "lora"),
     ),
 )
-def test_wkv_prepare_fp8_reference_and_graph(rows, scale_shape, head_size, later_layer, adapter, threshold):
-    from flashrwkv2 import infer_tmix_wkv_prepare_fp8_varlen
+def test_wkv_prepare_fp8_reference_and_graph(mode, rows, scale_shape, head_size, later_layer, adapter):
+    from flashrwkv2 import infer_tmix_wkv_prepare_w8a8_varlen, infer_tmix_wkv_prepare_w8a16_varlen
 
+    operator = infer_tmix_wkv_prepare_w8a16_varlen if mode == "w8a16" else infer_tmix_wkv_prepare_w8a8_varlen
     torch.manual_seed(20261129 + rows)
     channels = 2 * head_size
     shifted, dense, rank_in, rank_out, vectors, first = _inputs(rows, channels, 32, later_layer)
-    # Zero R/K/V activations exercise the dynamic scale floor on the padded path.
-    if rows > threshold:
+    # Zero R/K/V activations exercise the dynamic scale floor on the padded W8A8 path.
+    if mode == "w8a8":
         for index in (0, 2, 3):
             shifted[index][0].zero_()
     shape = {"channel": (channels,), "scalar": (), "vector": (1,)}[scale_shape]
@@ -354,7 +355,7 @@ def test_wkv_prepare_fp8_reference_and_graph(rows, scale_shape, head_size, later
     dense_reference = weights
     dense_scales = scales
     dense_inputs = (None,) * 3
-    if rows > threshold:
+    if mode == "w8a8":
         def quantized_input(x):
             values = x.float()
             scale = values.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12) / 448.0
@@ -365,8 +366,6 @@ def test_wkv_prepare_fp8_reference_and_graph(rows, scale_shape, head_size, later
         dense_inputs = tuple(quantized_input(shifted[i]) for i in (0, 2, 3))
 
     options = dict(zip(("receptance_weight_scale", "key_weight_scale", "value_weight_scale"), scales))
-    if threshold != 32:
-        options["w8a16_max_tokens"] = threshold
     adapters = [(None, None, 1.0, False)] * 3
     if adapter:
         a = torch.randn(8, channels, device="cuda") * 0.1
@@ -379,7 +378,7 @@ def test_wkv_prepare_fp8_reference_and_graph(rows, scale_shape, head_size, later
     lowrank_weights = (None,) * 8 if later_layer else (*rank_in, *rank_out)
 
     def run():
-        return infer_tmix_wkv_prepare_fp8_varlen(
+        return operator(
             *shifted, *weights, *lowrank_weights, *vectors,
             v_first=first, head_size=head_size, **options,
         )
@@ -398,7 +397,7 @@ def test_wkv_prepare_fp8_reference_and_graph(rows, scale_shape, head_size, later
         assert_relative_rmse(actual[0], expected[0], tolerance=0.0005)
     assert actual[-1] is (first if later_layer else actual[3])
 
-    if rows in (1, 37):
+    if (mode, rows) in (("w8a16", 1), ("w8a8", 37)):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             captured = run()

@@ -77,8 +77,43 @@ def infer_tmix_wkv_prepare_forward_varlen(
     )
 
 
+def _infer_fp8_varlen(
+    x_r, x_w, x_k, x_v, x_a, x_g,
+    receptance_weight, key_weight, value_weight,
+    w1, a1, g1, v1, w2, a2, g2, v2, v0, k_k, a0, k_a,
+    *,
+    receptance_weight_scale, key_weight_scale, value_weight_scale,
+    v_first, w1_runtime, a1_runtime, g1_runtime, v1_runtime,
+    w2_runtime, a2_runtime, g2_runtime, v2_runtime,
+    receptance_lora_a, receptance_lora_b, receptance_lora_scale,
+    key_lora_a, key_lora_b, key_lora_scale,
+    value_lora_a, value_lora_b, value_lora_scale,
+    receptance_use_nora, key_use_nora, value_use_nora,
+    head_size, w8a16,
+):
+    from .tilelang import prepare_fp8
+
+    lowrank, resolved_v1, resolved_v2 = _resolve_inference_lowrank(
+        w1, a1, g1, v1, w2, a2, g2, v2,
+        w1_runtime, a1_runtime, g1_runtime, v1_runtime,
+        w2_runtime, a2_runtime, g2_runtime, v2_runtime, v_first,
+    )
+    return prepare_fp8(
+        x_r, x_w, x_k, x_v, x_a, x_g,
+        (receptance_weight, key_weight, value_weight),
+        (receptance_weight_scale, key_weight_scale, value_weight_scale), *lowrank,
+        k_k=k_k, a0=a0, k_a=k_a, v_first=v_first, v0=v0, v1=resolved_v1, v2=resolved_v2,
+        head_size=head_size, w8a16=w8a16,
+        adapters=(
+            (receptance_lora_a, receptance_lora_b, receptance_lora_scale, receptance_use_nora),
+            (key_lora_a, key_lora_b, key_lora_scale, key_use_nora),
+            (value_lora_a, value_lora_b, value_lora_scale, value_use_nora),
+        ),
+    )
+
+
 @torch.no_grad()
-def infer_tmix_wkv_prepare_fp8_varlen(
+def infer_tmix_wkv_prepare_w8a16_varlen(
     x_r: torch.Tensor, x_w: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor, x_a: torch.Tensor, x_g: torch.Tensor,
     receptance_weight: torch.Tensor, key_weight: torch.Tensor, value_weight: torch.Tensor,
     w1: torch.Tensor | None, a1: torch.Tensor | None, g1: torch.Tensor | None, v1: torch.Tensor | None,
@@ -97,32 +132,67 @@ def infer_tmix_wkv_prepare_fp8_varlen(
     value_lora_a: torch.Tensor | None = None, value_lora_b: torch.Tensor | None = None, value_lora_scale: float = 1.0,
     receptance_use_nora: bool = False, key_use_nora: bool = False, value_use_nora: bool = False,
     head_size: int = 64, batch_size: int = 1, max_seqlen: int | None = None,
-    w8a16_max_tokens: int = 32,
 ) -> tuple[torch.Tensor, ...]:
-    """Prepare packed WKV7 inputs using FP8 R/K/V weights with FP32 scales.
-
-    W8A16 serves up to ``w8a16_max_tokens`` rows. Larger inputs use W8A8 with
-    dynamic per-token scales. Low-rank projections and adapters use BF16 inputs.
-    """
-    from .tilelang import prepare_fp8
-
+    """Prepare packed WKV7 inputs with BF16 activations and on-chip dequantized FP8 R/K/V weights (W8A16)."""
     del batch_size, max_seqlen
-    lowrank, resolved_v1, resolved_v2 = _resolve_inference_lowrank(
-        w1, a1, g1, v1, w2, a2, g2, v2,
-        w1_runtime, a1_runtime, g1_runtime, v1_runtime,
-        w2_runtime, a2_runtime, g2_runtime, v2_runtime, v_first,
-    )
-    return prepare_fp8(
+    return _infer_fp8_varlen(
         x_r, x_w, x_k, x_v, x_a, x_g,
-        (receptance_weight, key_weight, value_weight),
-        (receptance_weight_scale, key_weight_scale, value_weight_scale), *lowrank, w8a16_max_tokens,
-        k_k=k_k, a0=a0, k_a=k_a, v_first=v_first, v0=v0, v1=resolved_v1, v2=resolved_v2,
-        head_size=head_size,
-        adapters=(
-            (receptance_lora_a, receptance_lora_b, receptance_lora_scale, receptance_use_nora),
-            (key_lora_a, key_lora_b, key_lora_scale, key_use_nora),
-            (value_lora_a, value_lora_b, value_lora_scale, value_use_nora),
-        ),
+        receptance_weight, key_weight, value_weight,
+        w1, a1, g1, v1, w2, a2, g2, v2, v0, k_k, a0, k_a,
+        receptance_weight_scale=receptance_weight_scale,
+        key_weight_scale=key_weight_scale,
+        value_weight_scale=value_weight_scale,
+        v_first=v_first, w1_runtime=w1_runtime, a1_runtime=a1_runtime,
+        g1_runtime=g1_runtime, v1_runtime=v1_runtime, w2_runtime=w2_runtime,
+        a2_runtime=a2_runtime, g2_runtime=g2_runtime, v2_runtime=v2_runtime,
+        receptance_lora_a=receptance_lora_a, receptance_lora_b=receptance_lora_b,
+        receptance_lora_scale=receptance_lora_scale,
+        key_lora_a=key_lora_a, key_lora_b=key_lora_b, key_lora_scale=key_lora_scale,
+        value_lora_a=value_lora_a, value_lora_b=value_lora_b, value_lora_scale=value_lora_scale,
+        receptance_use_nora=receptance_use_nora, key_use_nora=key_use_nora,
+        value_use_nora=value_use_nora, head_size=head_size, w8a16=True,
+    )
+
+
+@torch.no_grad()
+def infer_tmix_wkv_prepare_w8a8_varlen(
+    x_r: torch.Tensor, x_w: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor, x_a: torch.Tensor, x_g: torch.Tensor,
+    receptance_weight: torch.Tensor, key_weight: torch.Tensor, value_weight: torch.Tensor,
+    w1: torch.Tensor | None, a1: torch.Tensor | None, g1: torch.Tensor | None, v1: torch.Tensor | None,
+    w2: torch.Tensor | None, a2: torch.Tensor | None, g2: torch.Tensor | None, v2: torch.Tensor | None,
+    v0: torch.Tensor | None, k_k: torch.Tensor, a0: torch.Tensor, k_a: torch.Tensor,
+    *,
+    receptance_weight_scale: torch.Tensor, key_weight_scale: torch.Tensor, value_weight_scale: torch.Tensor,
+    v_first: torch.Tensor | None = None,
+    w1_runtime: torch.Tensor | None = None, a1_runtime: torch.Tensor | None = None,
+    g1_runtime: torch.Tensor | None = None, v1_runtime: torch.Tensor | None = None,
+    w2_runtime: torch.Tensor | None = None, a2_runtime: torch.Tensor | None = None,
+    g2_runtime: torch.Tensor | None = None, v2_runtime: torch.Tensor | None = None,
+    receptance_lora_a: torch.Tensor | None = None, receptance_lora_b: torch.Tensor | None = None,
+    receptance_lora_scale: float = 1.0,
+    key_lora_a: torch.Tensor | None = None, key_lora_b: torch.Tensor | None = None, key_lora_scale: float = 1.0,
+    value_lora_a: torch.Tensor | None = None, value_lora_b: torch.Tensor | None = None, value_lora_scale: float = 1.0,
+    receptance_use_nora: bool = False, key_use_nora: bool = False, value_use_nora: bool = False,
+    head_size: int = 64, batch_size: int = 1, max_seqlen: int | None = None,
+) -> tuple[torch.Tensor, ...]:
+    """Prepare packed WKV7 inputs with dynamic per-token FP8 activations and FP8 R/K/V weights (W8A8)."""
+    del batch_size, max_seqlen
+    return _infer_fp8_varlen(
+        x_r, x_w, x_k, x_v, x_a, x_g,
+        receptance_weight, key_weight, value_weight,
+        w1, a1, g1, v1, w2, a2, g2, v2, v0, k_k, a0, k_a,
+        receptance_weight_scale=receptance_weight_scale,
+        key_weight_scale=key_weight_scale,
+        value_weight_scale=value_weight_scale,
+        v_first=v_first, w1_runtime=w1_runtime, a1_runtime=a1_runtime,
+        g1_runtime=g1_runtime, v1_runtime=v1_runtime, w2_runtime=w2_runtime,
+        a2_runtime=a2_runtime, g2_runtime=g2_runtime, v2_runtime=v2_runtime,
+        receptance_lora_a=receptance_lora_a, receptance_lora_b=receptance_lora_b,
+        receptance_lora_scale=receptance_lora_scale,
+        key_lora_a=key_lora_a, key_lora_b=key_lora_b, key_lora_scale=key_lora_scale,
+        value_lora_a=value_lora_a, value_lora_b=value_lora_b, value_lora_scale=value_lora_scale,
+        receptance_use_nora=receptance_use_nora, key_use_nora=key_use_nora,
+        value_use_nora=value_use_nora, head_size=head_size, w8a16=False,
     )
 
 
@@ -160,6 +230,8 @@ def pretrain_tmix_wkv_prepare_bf16(
 
 
 __all__ = [
-    "infer_tmix_wkv_prepare_forward_varlen", "infer_tmix_wkv_prepare_fp8_varlen",
+    "infer_tmix_wkv_prepare_forward_varlen",
+    "infer_tmix_wkv_prepare_w8a8_varlen",
+    "infer_tmix_wkv_prepare_w8a16_varlen",
     "pretrain_tmix_wkv_prepare_bf16",
 ]

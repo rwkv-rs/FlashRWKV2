@@ -41,12 +41,6 @@ def validate_weight(weight, weight_scale, reference, name):
         raise ValueError(f"{name}_scale must be contiguous CUDA float32 [{channels}], [1], or scalar on the input device")
 
 
-def use_w8a16(tokens, w8a16_max_tokens):
-    if type(w8a16_max_tokens) is not int or w8a16_max_tokens < 0:
-        raise ValueError("w8a16_max_tokens must be a nonnegative integer")
-    return tokens <= w8a16_max_tokens
-
-
 @T.macro
 def quantize_row(values, out, scales, row, channels):
     """Quantize a row in registers and store its FP32 dequantization scale."""
