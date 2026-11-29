@@ -87,31 +87,19 @@ def _quantize_program(channels, count, use_status=False):
             values[col] = T.if_then_else(row < rows and col < channels, T.cast(X[row, col], T.float32), 0)
         quantize_row(values, Q, Scale, row, channels)
 
-    if use_status:
-        @T.prim_func
-        def quantize_fp8_packed(
-            X: T.Tensor((rows, channels), T.bfloat16),
-            Status: T.Tensor((3,), T.int32),
-            Q: T.Tensor((padded_rows, channels), T.float8_e4m3fn),
-            Scale: T.Tensor((padded_rows, 1), T.float32),
-        ):
-            with T.Kernel(padded_rows, threads=threads) as row:
-                if Status[0] == 0 and row < Status[1] and row < rows:
-                    quantize(X, Q, Scale, row)
-                else:
-                    zero_quantized_row(Q, Scale, row, channels)
-
-        return quantize_fp8_packed
-
     if count == 1:
         @T.prim_func
         def quantize_fp8(
             X: T.Tensor((rows, channels), T.bfloat16),
+            Status: T.Tensor((3 if use_status else 0,), T.int32),
             Q: T.Tensor((padded_rows, channels), T.float8_e4m3fn),
             Scale: T.Tensor((padded_rows, 1), T.float32),
         ):
             with T.Kernel(padded_rows, threads=threads) as row:
-                quantize(X, Q, Scale, row)
+                if not use_status or (Status[0] == 0 and row < Status[1] and row < rows):
+                    quantize(X, Q, Scale, row)
+                else:
+                    zero_quantized_row(Q, Scale, row, channels)
 
         return quantize_fp8
 
@@ -165,7 +153,12 @@ def quantize_rows(*inputs, pad_rows=False, status=None):
     )
     scales = tuple(torch.empty((padded_rows, 1), dtype=torch.float32, device=device) for _ in inputs)
     if rows:
-        args = tuple(map(_aligned, inputs)) if status is None else (*inputs, status)
+        aligned = tuple(map(_aligned, inputs))
+        if len(inputs) == 1:
+            status_arg = inputs[0].new_empty(0, dtype=torch.int32) if status is None else status
+            args = (*aligned, status_arg)
+        else:
+            args = aligned
         _compile_quantize(channels, len(inputs), _target(device), status is not None)(
             *args, *quantized, *scales,
         )

@@ -14,6 +14,25 @@ def _original_weight(original: torch.Tensor | None, runtime: torch.Tensor | None
     return runtime.t()
 
 
+def _resolve_inference_lowrank(
+    w1, a1, g1, v1, w2, a2, g2, v2,
+    w1_runtime, a1_runtime, g1_runtime, v1_runtime,
+    w2_runtime, a2_runtime, g2_runtime, v2_runtime,
+    v_first,
+):
+    lowrank = tuple(
+        _original_weight(original, runtime, name)
+        for original, runtime, name in (
+            (w1, w1_runtime, "w1"), (w2, w2_runtime, "w2"),
+            (a1, a1_runtime, "a1"), (a2, a2_runtime, "a2"),
+            (g1, g1_runtime, "g1"), (g2, g2_runtime, "g2"),
+        )
+    )
+    resolved_v1 = None if v_first is None else _original_weight(v1, v1_runtime, "v1")
+    resolved_v2 = None if v_first is None else _original_weight(v2, v2_runtime, "v2")
+    return lowrank, resolved_v1, resolved_v2
+
+
 def infer_tmix_wkv_prepare_forward_varlen(
     x_r: torch.Tensor, x_w: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor, x_a: torch.Tensor, x_g: torch.Tensor,
     receptance_weight: torch.Tensor, key_weight: torch.Tensor, value_weight: torch.Tensor,
@@ -41,19 +60,14 @@ def infer_tmix_wkv_prepare_forward_varlen(
     from .tilelang import prepare
 
     del batch_size, max_seqlen
-    lowrank = tuple(
-        _original_weight(original, runtime, name)
-        for original, runtime, name in (
-            (w1, w1_runtime, "w1"), (w2, w2_runtime, "w2"),
-            (a1, a1_runtime, "a1"), (a2, a2_runtime, "a2"),
-            (g1, g1_runtime, "g1"), (g2, g2_runtime, "g2"),
-        )
+    lowrank, resolved_v1, resolved_v2 = _resolve_inference_lowrank(
+        w1, a1, g1, v1, w2, a2, g2, v2,
+        w1_runtime, a1_runtime, g1_runtime, v1_runtime,
+        w2_runtime, a2_runtime, g2_runtime, v2_runtime, v_first,
     )
     return prepare(
         x_r, x_w, x_k, x_v, x_a, x_g, receptance_weight, key_weight, value_weight, *lowrank,
-        k_k=k_k, a0=a0, k_a=k_a, v_first=v_first, v0=v0,
-        v1=None if v_first is None else _original_weight(v1, v1_runtime, "v1"),
-        v2=None if v_first is None else _original_weight(v2, v2_runtime, "v2"),
+        k_k=k_k, a0=a0, k_a=k_a, v_first=v_first, v0=v0, v1=resolved_v1, v2=resolved_v2,
         head_size=head_size,
         adapters=(
             (receptance_lora_a, receptance_lora_b, receptance_lora_scale, receptance_use_nora),
@@ -93,21 +107,16 @@ def infer_tmix_wkv_prepare_fp8_varlen(
     from .tilelang import prepare_fp8
 
     del batch_size, max_seqlen
-    lowrank = tuple(
-        _original_weight(original, runtime, name)
-        for original, runtime, name in (
-            (w1, w1_runtime, "w1"), (w2, w2_runtime, "w2"),
-            (a1, a1_runtime, "a1"), (a2, a2_runtime, "a2"),
-            (g1, g1_runtime, "g1"), (g2, g2_runtime, "g2"),
-        )
+    lowrank, resolved_v1, resolved_v2 = _resolve_inference_lowrank(
+        w1, a1, g1, v1, w2, a2, g2, v2,
+        w1_runtime, a1_runtime, g1_runtime, v1_runtime,
+        w2_runtime, a2_runtime, g2_runtime, v2_runtime, v_first,
     )
     return prepare_fp8(
         x_r, x_w, x_k, x_v, x_a, x_g,
         (receptance_weight, key_weight, value_weight),
         (receptance_weight_scale, key_weight_scale, value_weight_scale), *lowrank, w8a16_max_tokens,
-        k_k=k_k, a0=a0, k_a=k_a, v_first=v_first, v0=v0,
-        v1=None if v_first is None else _original_weight(v1, v1_runtime, "v1"),
-        v2=None if v_first is None else _original_weight(v2, v2_runtime, "v2"),
+        k_k=k_k, a0=a0, k_a=k_a, v_first=v_first, v0=v0, v1=resolved_v1, v2=resolved_v2,
         head_size=head_size,
         adapters=(
             (receptance_lora_a, receptance_lora_b, receptance_lora_scale, receptance_use_nora),

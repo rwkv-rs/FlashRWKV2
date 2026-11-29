@@ -102,18 +102,13 @@ def moe_prep_rows(x, res, weight, bias, mix, pool, indices, status, eps, saved, 
 
 
 @tilelang.jit(pass_configs={"tl.enable_fast_math": False}, out_idx=[3])
-def _router_logits(channels: int, experts: int, weight_dtype: str, rows_per_block: int):
+def _router_logits(channels: int, experts: int, weight_dtype: str):
     rows = T.dynamic("rows")
     block = min(256, tilelang.next_power_of_2(channels))
     threads = max(32, min(block, 128))
-    columns_per_thread = T.ceildiv(block, threads)
-    weight_layout = T.Fragment(
+    layout = T.Fragment(
         (block,), forward_thread_fn=lambda c: c % threads,
         forward_index_fn=lambda c: c // threads,
-    )
-    product_layout = T.Fragment(
-        (rows_per_block, block), forward_thread_fn=lambda r, c: c % threads,
-        forward_index_fn=lambda r, c: r * columns_per_thread + c // threads,
     )
 
     @T.prim_func
@@ -123,27 +118,23 @@ def _router_logits(channels: int, experts: int, weight_dtype: str, rows_per_bloc
         Status: T.Tensor((3,), T.int32),
         Logits: T.Tensor((rows, experts), T.float32),
     ):
-        with T.Kernel(T.ceildiv(rows, rows_per_block), experts, threads=threads) as (tile, expert):
-            weights = T.alloc_fragment((block,), T.float32)
-            partial = T.alloc_fragment((rows_per_block, block), T.float32)
-            result = T.alloc_fragment((rows_per_block,), T.float32)
-            T.annotate_layout({weights: weight_layout, partial: product_layout})
-            if Status[0] == 0 and tile * rows_per_block < Status[1]:
+        with T.Kernel(rows, experts, threads=threads) as (row, expert):
+            partial = T.alloc_fragment((block,), T.float32)
+            result = T.alloc_fragment((1,), T.float32)
+            T.annotate_layout({partial: layout})
+            if Status[0] == 0 and row < Status[1]:
                 T.clear(partial)
                 for k in T.serial(T.ceildiv(channels, block)):
                     for c in T.Parallel(block):
                         channel = k * block + c
-                        weights[c] = T.if_then_else(channel < channels, T.cast(Router[expert, channel], T.float32), 0)
-                    for r, c in T.Parallel(rows_per_block, block):
-                        row = tile * rows_per_block + r
-                        channel = k * block + c
-                        if channel < channels and row < Status[1]:
-                            partial[r, c] += T.cast(Flat[row, channel], T.float32) * weights[c]
-                T.reduce_sum(partial, result, dim=1)
-                for r in T.Parallel(rows_per_block):
-                    row = tile * rows_per_block + r
-                    if row < Status[1]:
-                        Logits[row, expert] = result[r]
+                        if channel < channels:
+                            partial[c] += (
+                                T.cast(Flat[row, channel], T.float32)
+                                * T.cast(Router[expert, channel], T.float32)
+                            )
+                T.reduce_sum(partial, result, dim=0)
+                if T.get_thread_binding() == 0:
+                    Logits[row, expert] = result[0]
 
     return kernel
 
@@ -275,7 +266,7 @@ def moe_router(flat, weight, bias, top_k, routed_scale, normalize, status):
     experts = weight.shape[0]
     dtype = str(weight.dtype).removeprefix("torch.")
     if rows <= 32:
-        logits = _router_logits(channels, experts, dtype, 1)(flat, weight, status)
+        logits = _router_logits(channels, experts, dtype)(flat, weight, status)
     else:
         matmul = torch.backends.cuda.matmul
         precision = getattr(matmul, "fp32_precision", None)

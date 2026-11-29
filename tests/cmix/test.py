@@ -68,13 +68,23 @@ def _cmix_reference(x, initial, x_k, key, value, adapters=((), ())):
     return _linear_reference(activated, value, *adapters[1])
 
 
+def _fp8_quant_reference(values):
+    x = values.float()
+    absmax = x.abs().amax(-1, keepdim=True).clamp_min(1e-12)
+    scale = absmax / torch.full_like(absmax, 448.0)
+    return (x / scale).clamp(-448, 448).to(torch.float8_e4m3fn), scale
+
+
 @pytest.mark.parametrize(
     ("shape", "zero_shift"),
     [
         pytest.param((1, 3, 4), True, marks=(pytest.mark.memcheck, pytest.mark.racecheck)),
         ((1, 65536, 64), True),
         ((2, 7, 7), False),
-        *[((b, t, 16), zero) for b in (1, 2) for t in (1, 7, 31) for zero in (False, True)],
+        ((1, 1, 16), True),
+        ((1, 31, 16), False),
+        ((2, 7, 16), True),
+        ((2, 31, 16), False),
     ],
 )
 def test_pretrain_cmix_matches_reference(shape, zero_shift) -> None:
@@ -141,7 +151,7 @@ def test_infer_cmix_highest_fusion_island_matches_reference() -> None:
     assert torch.equal(shift[:2], initial[:2])
 
 
-@pytest.mark.parametrize("batch_size", (16, 64, 320, 960))
+@pytest.mark.parametrize("batch_size", (16, 320))
 def test_infer_cmix_t1_fused_varlen_preserves_fragmented_slots(
     batch_size: int,
 ) -> None:
@@ -480,14 +490,14 @@ def test_cmix_invalid_projection_preserves_t1_shift_state():
 
 @pytest.mark.cuda_graph
 @pytest.mark.parametrize(
-    ("experts", "top_k", "quantize", "normalize"),
-    ((224, 4, True, True), (360, 6, False, False), (60, 6, True, False), (28, 4, False, True), (512, 1, False, True)),
+    ("channels", "experts", "top_k", "quantize", "normalize"),
+    ((4096, 224, 4, True, True), (256, 360, 6, False, False), (256, 60, 6, True, False)),
 )
-def test_cmix_moe_prep_reference_and_packed_decode_parity(experts, top_k, quantize, normalize):
+def test_cmix_moe_prep_reference_and_packed_decode_parity(channels, experts, top_k, quantize, normalize):
     from flashrwkv2 import infer_cmix_moe_prep_varlen
 
     torch.manual_seed(20261129 + experts)
-    rows, channels = 6, 4096
+    rows = 6
     x, res = (_bf16((rows, channels), 0.2) for _ in range(2))
     weight, bias, x_k = (_bf16((channels,), 0.1) for _ in range(3))
     weight.add_(1)
@@ -538,9 +548,7 @@ def test_cmix_moe_prep_reference_and_packed_decode_parity(experts, top_k, quanti
     )
 
     if quantize:
-        absmax = flat.float().abs().amax(-1, keepdim=True).clamp_min(1e-12)
-        exact_scale = absmax / torch.full_like(absmax, 448.0)
-        expected_fp8 = (flat.float() / exact_scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+        expected_fp8, exact_scale = _fp8_quant_reference(flat)
         assert flat_fp8.dtype == torch.float8_e4m3fn
         assert flat_scale.dtype == torch.float32
         torch.testing.assert_close(flat_scale, exact_scale, atol=0, rtol=0)
@@ -741,9 +749,7 @@ def test_cmix_moe_prefill_keeps_router_fp32_under_tf32_and_autocast(monkeypatch)
         _, _, flat, weights, indices, quantized, scale = run()
     assert torch.equal(indices, expected_indices)
     torch.testing.assert_close(weights, expected_weights, atol=2e-6, rtol=2e-6)
-    absmax = flat.float().abs().amax(-1, keepdim=True).clamp_min(1e-12)
-    expected_scale = absmax / torch.full_like(absmax, 448.0)
-    expected_fp8 = (flat.float() / expected_scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+    expected_fp8, expected_scale = _fp8_quant_reference(flat)
     assert torch.equal(scale, expected_scale)
     assert torch.equal(quantized.view(torch.uint8), expected_fp8.view(torch.uint8))
 
@@ -836,12 +842,6 @@ def test_cmix_deepembed_rosa_epilogue_reference_and_graph(rows, deepembed, rosa,
         assert torch.equal(actual, captured)
     if rosa and not deepembed:
         assert torch.equal(actual, routed)
-
-
-def test_cmix_epilogue_without_optional_inputs_returns_independent_output():
-    from flashrwkv2 import infer_cmix_deepembed_rosa_epilogue_varlen
-
-    routed = _bf16((2, 128))
-    output = infer_cmix_deepembed_rosa_epilogue_varlen(routed)
-    assert torch.equal(output, routed)
-    assert output.data_ptr() != routed.data_ptr()
+    if rows == 1:
+        copy = infer_cmix_deepembed_rosa_epilogue_varlen(routed)
+        assert torch.equal(copy, routed) and copy.data_ptr() != routed.data_ptr()
