@@ -38,6 +38,47 @@ def infer_tmix_readout_forward_varlen(
     )
 
 
+@torch.no_grad()
+def infer_tmix_readout_fp8_varlen(
+    wkv_output: torch.Tensor,
+    receptance: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    r_k: torch.Tensor,
+    ln_weight: torch.Tensor,
+    ln_bias: torch.Tensor,
+    gate: torch.Tensor,
+    output_weight: torch.Tensor,
+    output_weight_scale: torch.Tensor,
+    *,
+    output_lora_a: torch.Tensor | None = None,
+    output_lora_b: torch.Tensor | None = None,
+    output_lora_scale: float = 1.0,
+    head_size: int = 64,
+    batch_size: int = 1,
+    max_seqlen: int | None = None,
+    output_use_nora: bool = False,
+    w8a16_max_tokens: int = 32,
+) -> torch.Tensor:
+    """Packed TMix readout with FP8 E4M3 output weights and BF16 output.
+
+    Up to ``w8a16_max_tokens`` rows use BF16 activations with on-chip weight
+    dequantization. Larger inputs use fused readout and per-token FP8 quantization.
+    """
+    from .tilelang import readout_fp8
+
+    del batch_size, max_seqlen
+    if wkv_output.ndim != 2:
+        raise ValueError("wkv_output must have packed shape [total_tokens,C]")
+    return readout_fp8(
+        wkv_output, receptance, key, value, r_k, ln_weight, ln_bias, gate,
+        output_weight, output_weight_scale, head_size, w8a16_max_tokens,
+        output_lora_a, output_lora_b, output_lora_scale, output_use_nora,
+    )
+
+
 from .pretrain import pretrain_tmix_readout_bf16
 
-__all__ = ["infer_tmix_readout_forward_varlen", "pretrain_tmix_readout_bf16"]
+__all__ = [
+    "infer_tmix_readout_forward_varlen", "infer_tmix_readout_fp8_varlen", "pretrain_tmix_readout_bf16",
+]

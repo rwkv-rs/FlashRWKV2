@@ -6,6 +6,7 @@ import inspect
 
 import pytest
 import torch
+from utils import assert_relative_rmse
 
 from flashrwkv2.tmix.readout import (
     infer_tmix_readout_forward_varlen,
@@ -31,6 +32,23 @@ def test_readout_public_contract() -> None:
         inspect.signature(pretrain_tmix_readout_bf16).parameters["head_size"].default
         == 64
     )
+
+
+@pytest.mark.parametrize(
+    ("rows", "head_size", "error"),
+    [(0, 64, "nonempty"), (1, 32, "head_size"), (37, 64, "readout x must be CUDA")],
+)
+def test_readout_fp8_validates_inputs_before_projection(rows, head_size, error):
+    from flashrwkv2 import infer_tmix_readout_fp8_varlen
+
+    x = torch.empty(rows, 64, dtype=torch.bfloat16)
+    vector = torch.empty(64, dtype=torch.bfloat16)
+    invalid_weight = torch.empty(0)
+    with pytest.raises(ValueError, match=error):
+        infer_tmix_readout_fp8_varlen(
+            x, x, x, x, vector, vector, vector, x, invalid_weight, invalid_weight,
+            head_size=head_size,
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -95,6 +113,94 @@ def test_readout_inference_matches_reference(head_size: int, wkv_dtype: torch.dt
     assert float(error.square().mean().sqrt() / reference_rms) <= eps
     assert float(error.abs().max() / reference_rms) <= 8 * eps
 
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.cuda
+@pytest.mark.cuda_graph
+@pytest.mark.parametrize(
+    ("rows", "head_size", "wkv_dtype", "scale_shape", "adapter"),
+    (
+        (1, 64, torch.bfloat16, "channel", None),
+        (16, 128, torch.float32, "scalar", "lora"),
+        (32, 256, torch.bfloat16, "vector", "nora"),
+        (37, 256, torch.float32, "channel", "nora"),
+        (64, 64, torch.float32, "scalar", "lora"),
+        (128, 128, torch.bfloat16, "vector", None),
+    ),
+)
+def test_readout_fp8_reference_and_graph(rows, head_size, wkv_dtype, scale_shape, adapter):
+    from flashrwkv2 import infer_tmix_readout_fp8_varlen
+
+    torch.manual_seed(20261201 + rows)
+    heads = 3
+    channels = heads * head_size
+
+    def bf16(*shape, scale=1.0):
+        return torch.randn(shape, device="cuda", dtype=torch.bfloat16) * scale
+
+    wkv = torch.randn(rows, channels, device="cuda", dtype=wkv_dtype)
+    if wkv_dtype == torch.float32:
+        wkv.mul_(100_000)
+    r, k, v, gate = (bf16(rows, channels, scale=0.2) for _ in range(4))
+    if rows > 32:
+        gate[0].zero_()
+    r_k = bf16(heads, head_size)
+    ln_weight, ln_bias = (bf16(channels) for _ in range(2))
+    shape = {"channel": (channels,), "scalar": (), "vector": (1,)}[scale_shape]
+    scale = torch.rand(shape, device="cuda").mul_(0.002).add_(0.002)
+    weight = (bf16(channels, channels, scale=0.04).float() / scale.reshape(-1, 1)).to(torch.float8_e4m3fn)
+    if rows == 1:
+        # Isolate the W8A16 projection with exactly representable prelinear values.
+        wkv.zero_()
+        r.zero_()
+        gate.fill_(1)
+        scale.fill_(1e-6)
+    options = {}
+    if adapter:
+        a = torch.randn(8, channels, device="cuda") * 0.1
+        b = torch.randn(channels, 8, device="cuda") * 0.1
+        options.update(output_lora_a=a, output_lora_b=b, output_lora_scale=0.5, output_use_nora=adapter == "nora")
+
+    def run():
+        return infer_tmix_readout_fp8_varlen(
+            wkv, r, k, v, r_k, ln_weight, ln_bias, gate, weight, scale,
+            head_size=head_size, **options,
+        )
+
+    centered = wkv.float().view(rows, heads, head_size)
+    centered = centered - centered.mean(dim=-1, keepdim=True)
+    ln = centered * torch.rsqrt(centered.square().mean(dim=-1, keepdim=True) + 64.0e-5)
+    bonus = ((r.float() * k.float()).view(rows, heads, head_size) * r_k.float()).sum(-1, keepdim=True)
+    hidden = (
+        (ln * ln_weight.float().view(heads, head_size) + ln_bias.float().view(heads, head_size)
+         + bonus * v.float().view(rows, heads, head_size)).view(rows, channels) * gate.float()
+    ).bfloat16()
+    base_hidden = hidden.float()
+    if rows <= 32:
+        expected = ((base_hidden @ weight.float().t()) * scale).bfloat16()
+    else:
+        a_scale = base_hidden.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12) / 448.0
+        base_hidden = (base_hidden / a_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * a_scale
+        dequantized = weight.float() * scale.reshape(-1, 1)
+        expected = (base_hidden @ dequantized.t()).bfloat16()
+    if adapter:
+        if adapter == "nora":
+            a = a / (a.norm(dim=0, keepdim=True) + 1.0e-6)
+        features = (hidden.float() @ a.bfloat16().float().t()).bfloat16()
+        expected = (expected.float() + 0.5 * (features.float() @ b.bfloat16().float().t())).bfloat16()
+
+    actual = run()
+    assert actual.shape == (rows, channels)
+    assert actual.dtype == torch.bfloat16
+    assert_relative_rmse(actual, expected, tolerance=0.012)
+    if rows == 1:
+        assert_relative_rmse(actual, expected, tolerance=0.0005)
+    if rows in (1, 37):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run()
+        graph.replay()
+        assert torch.equal(actual, captured)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

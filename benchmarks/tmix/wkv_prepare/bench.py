@@ -25,8 +25,10 @@ def benchmark(args):
         raise ValueError("--tune requires the TileLang implementation")
     operator = args.operator or ("pretrain" if args.adapter_rank else "infer")
     backward = args.backward or (args.operator is None and bool(args.adapter_rank))
-    if operator == "infer" and backward:
+    if operator != "pretrain" and backward:
         raise ValueError("--backward requires the pretrain operator")
+    if operator == "infer-fp8" and (not tilelang or args.tune):
+        raise ValueError("infer-fp8 requires TileLang and uses fixed kernel configurations")
     if not tilelang and operator == "infer" and args.adapter_rank:
         raise ValueError("CUDA baseline inference has no NoRA parameters")
     torch.manual_seed(args.seed)
@@ -48,6 +50,14 @@ def benchmark(args):
     )
     shifted = [random(*shape, grad=backward) for _ in range(6)]
     dense = [random(channels, channels, grad=full_training) for _ in range(3)]
+    if operator == "infer-fp8":
+        from flashrwkv2.tmix.wkv_prepare import infer_tmix_wkv_prepare_fp8_varlen
+
+        dense_scales = [w.float().abs().amax(dim=1).clamp_min(1e-12) / 448.0 for w in dense]
+        fp8_dense = [
+            (w.float() / scale[:, None]).clamp(-448, 448).to(torch.float8_e4m3fn)
+            for w, scale in zip(dense, dense_scales, strict=True)
+        ]
     rank_in = [random(size, channels) for size in ranks]
     rank_out = [random(channels, size) for size in ranks]
     runtime_in = [
@@ -145,7 +155,21 @@ def benchmark(args):
     )
 
     def run():
-        if operator == "infer":
+        if operator == "infer-fp8":
+            outputs = infer_tmix_wkv_prepare_fp8_varlen(
+                *shifted,
+                *fp8_dense,
+                *rank_in,
+                *rank_out,
+                *vectors,
+                v_first=first,
+                head_size=args.head_size,
+                receptance_weight_scale=dense_scales[0],
+                key_weight_scale=dense_scales[1],
+                value_weight_scale=dense_scales[2],
+                **adapter_options,
+            )
+        elif operator == "infer":
             outputs = infer_tmix_wkv_prepare_forward_varlen(
                 *shifted,
                 *dense,
@@ -190,9 +214,11 @@ def benchmark(args):
             dense_inputs, dense_weights, (0, 0, 0), (None,) * 3, benchmark=run
         )
     return {
-        "operator": "pretrain_tmix_wkv_prepare_bf16"
-        if operator == "pretrain"
-        else "infer_tmix_wkv_prepare_forward_varlen",
+        "operator": {
+            "pretrain": "pretrain_tmix_wkv_prepare_bf16",
+            "infer": "infer_tmix_wkv_prepare_forward_varlen",
+            "infer-fp8": "infer_tmix_wkv_prepare_fp8_varlen",
+        }[operator],
         "profile": f"tokens={args.tokens}/channels={channels}/rank={rank_profile}/adapter_rank={args.adapter_rank}",
         "tokens": args.tokens,
         "channels": channels,
@@ -223,7 +249,7 @@ def main():
                         help="independent w,a,g,v ranks")
     parser.add_argument("--head-size", type=int, choices=(64, 128, 256), default=64)
     parser.add_argument("--adapter-rank", type=int, default=0)
-    parser.add_argument("--operator", choices=("infer", "pretrain"))
+    parser.add_argument("--operator", choices=("infer", "infer-fp8", "pretrain"))
     parser.add_argument("--backward", action="store_true")
     parser.add_argument("--later-layer", action="store_true")
     parser.add_argument("--tune", action="store_true")

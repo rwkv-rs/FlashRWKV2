@@ -476,3 +476,372 @@ def test_cmix_invalid_projection_preserves_t1_shift_state():
             max_seqlen=1,
         )
     assert torch.equal(state, before)
+
+
+@pytest.mark.cuda_graph
+@pytest.mark.parametrize(
+    ("experts", "top_k", "quantize", "normalize"),
+    ((224, 4, True, True), (360, 6, False, False), (60, 6, True, False), (28, 4, False, True), (512, 1, False, True)),
+)
+def test_cmix_moe_prep_reference_and_packed_decode_parity(experts, top_k, quantize, normalize):
+    from flashrwkv2 import infer_cmix_moe_prep_varlen
+
+    torch.manual_seed(20261129 + experts)
+    rows, channels = 6, 4096
+    x, res = (_bf16((rows, channels), 0.2) for _ in range(2))
+    weight, bias, x_k = (_bf16((channels,), 0.1) for _ in range(3))
+    weight.add_(1)
+    router = torch.randn(experts, channels, device="cuda") * 0.02
+    if experts == 60:
+        router = router.bfloat16()
+    correction = torch.randn(experts, device="cuda") * 0.1 if experts != 360 else None
+    initial = _bf16((5, channels), 0.5)
+    slots = torch.tensor([3, 1, 4], device="cuda", dtype=torch.int32)
+    cu = slots.new_tensor([0, 2, 3, 6])
+    ticket = prepare_tmix_wkv7_recurrent_metadata(
+        cu, slots, total_tokens=rows, state_pool_size=len(initial), max_seqlen=3,
+    )
+    scaling = 1.7
+    state = initial.clone()
+    saved = torch.full_like(x, 123)
+
+    def run(metadata=ticket):
+        return infer_cmix_moe_prep_varlen(
+            x, res, weight, bias, x_k, router, top_k,
+            shift_state_pool=state, cu_seqlens=cu, state_indices=slots, validated_metadata=metadata,
+            e_score_correction_bias=correction, routed_scaling_factor=scaling, norm_topk_prob=normalize,
+            save_normalized=saved, quantize_fp8=quantize,
+        )
+
+    summed, normed, flat, weights, indices, flat_fp8, flat_scale = run()
+    residual_ref, norm_ref = _norm_reference(x, res, weight, bias)
+    previous = torch.stack((initial[3], norm_ref[0], initial[1], initial[4], norm_ref[3], norm_ref[4])).float()
+    flat_ref = (norm_ref.float() + (previous - norm_ref.float()) * x_k.float()).bfloat16()
+    assert torch.equal(summed, residual_ref)
+    torch.testing.assert_close(normed, norm_ref, atol=0.008, rtol=0.008)
+    torch.testing.assert_close(flat, flat_ref, atol=0.008, rtol=0.008)
+    assert torch.equal(saved, normed)
+
+    scores = (flat.float() @ router.float().t()).sigmoid()
+    corrected = scores if correction is None else scores + correction
+    expected_indices = corrected.topk(top_k, dim=-1, sorted=False).indices
+    expected_weights = scores.gather(1, expected_indices)
+    if normalize:
+        expected_weights = expected_weights / (expected_weights.sum(-1, keepdim=True) + 1e-20)
+    expected_weights = expected_weights * scaling
+    assert indices.dtype == torch.int64 and weights.dtype == torch.float32
+    ordered, order = indices.sort(dim=-1)
+    expected_ordered, expected_order = expected_indices.sort(dim=-1)
+    assert torch.equal(ordered, expected_ordered)
+    torch.testing.assert_close(
+        weights.gather(1, order), expected_weights.gather(1, expected_order), atol=2e-6, rtol=2e-6,
+    )
+
+    if quantize:
+        absmax = flat.float().abs().amax(-1, keepdim=True).clamp_min(1e-12)
+        exact_scale = absmax / torch.full_like(absmax, 448.0)
+        expected_fp8 = (flat.float() / exact_scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+        assert flat_fp8.dtype == torch.float8_e4m3fn
+        assert flat_scale.dtype == torch.float32
+        torch.testing.assert_close(flat_scale, exact_scale, atol=0, rtol=0)
+        assert torch.equal(flat_fp8.view(torch.uint8), expected_fp8.view(torch.uint8))
+    else:
+        assert flat_fp8 is None and flat_scale is None
+
+    decode = initial.clone()
+    one = cu.new_tensor([0, 1])
+    for row, sequence in enumerate((0, 0, 1, 2, 2, 2)):
+        decoded = infer_cmix_moe_prep_varlen(
+            x[row:row + 1], res[row:row + 1], weight, bias, x_k, router, top_k,
+            shift_state_pool=decode, cu_seqlens=one, state_indices=slots[sequence:sequence + 1],
+            max_seqlen=1, quantize_fp8=quantize,
+        )
+        for packed, step in zip((summed, normed, flat), decoded[:3], strict=True):
+            assert torch.equal(packed[row:row + 1], step)
+        if quantize:
+            assert torch.equal(flat_fp8[row:row + 1].view(torch.uint8), decoded[5].view(torch.uint8))
+            assert torch.equal(flat_scale[row:row + 1], decoded[6])
+    assert torch.equal(decode, state)
+    assert torch.equal(state[slots.long()], normed[[1, 2, 5]])
+    assert torch.equal(state[[0, 2]], initial[[0, 2]])
+
+    if experts == 224:
+        final_state = state.clone()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            graph_ticket = prepare_tmix_wkv7_recurrent_metadata(
+                cu, slots, total_tokens=rows, state_pool_size=len(initial), max_seqlen=3,
+            )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = run(graph_ticket)
+        state.copy_(initial)
+        graph.replay()
+        assert torch.equal(state, final_state)
+        for actual, expected in zip(captured[:5], (summed, normed, flat, weights, indices), strict=True):
+            assert torch.equal(actual, expected)
+        assert torch.equal(captured[5].view(torch.uint8), flat_fp8.view(torch.uint8))
+        assert torch.equal(captured[6], flat_scale)
+
+
+def test_cmix_moe_prep_rejects_invalid_inputs_before_state_write():
+    from flashrwkv2 import infer_cmix_moe_prep_varlen
+
+    rows, channels, experts = 2, 64, 28
+    x = _bf16((rows, channels))
+    vector = _bf16((channels,))
+    router = torch.randn(experts, channels, device="cuda")
+    state = _bf16((4, channels))
+    before = state.clone()
+    cu = torch.arange(rows + 1, device="cuda", dtype=torch.int32)
+    slots = cu.new_tensor([3, 1])
+    ticket = prepare_tmix_wkv7_recurrent_metadata(
+        cu, slots, total_tokens=rows, state_pool_size=len(state), max_seqlen=1,
+    )
+
+    def run(router_weight=router, top_k=4, **kwargs):
+        return infer_cmix_moe_prep_varlen(
+            x, x, vector, vector, vector, router_weight, top_k,
+            shift_state_pool=state, cu_seqlens=cu, state_indices=slots, validated_metadata=ticket, **kwargs,
+        )
+
+    for invalid in (
+        dict(top_k=0),
+        dict(top_k=experts + 1),
+        dict(router_weight=router[:, :-1]),
+        dict(router_weight=router.half()),
+        dict(e_score_correction_bias=vector[:experts]),
+        dict(routed_scaling_factor=float("nan")),
+        dict(save_normalized=x),
+        dict(save_normalized=state[1:3]),
+    ):
+        with pytest.raises((ValueError, RuntimeError)):
+            run(**invalid)
+        assert torch.equal(state, before)
+    slots[0] = 0
+    with pytest.raises(RuntimeError):
+        run()
+    assert torch.equal(state, before)
+
+
+@pytest.mark.cuda_graph
+@pytest.mark.memcheck
+@pytest.mark.racecheck
+@pytest.mark.parametrize("length", (1, 10))
+def test_cmix_moe_prep_live_graph_initializes_inactive_rows(length):
+    from flashrwkv2 import infer_cmix_moe_prep_varlen
+
+    torch.manual_seed(20261214)
+    batch, channels, experts, top_k = 4, 128, 224, 4
+    rows = batch * length
+    x, res = (_bf16((rows, channels)) for _ in range(2))
+    weight, bias, mix = (_bf16((channels,)) for _ in range(3))
+    router = torch.randn(experts, channels, device="cuda") * 0.03
+    initial = _bf16((5, channels))
+    state = initial.clone()
+    saved = torch.full_like(x, 123)
+    slots = torch.tensor([3, 1, 4, 0], device="cuda", dtype=torch.int32)
+    cu = torch.arange(batch + 1, device="cuda", dtype=torch.int32) * length
+    active_rows, active_seqs = cu.new_tensor([rows]), cu.new_tensor([batch])
+
+    def launch():
+        ticket = prepare_tmix_wkv7_recurrent_metadata(
+            cu, slots, state_pool_size=state.shape[0], token_capacity=rows,
+            sequence_capacity=batch, max_seqlen_capacity=length,
+            num_active_tokens=active_rows, num_active_sequences=active_seqs,
+        )
+        result = infer_cmix_moe_prep_varlen(
+            x, res, weight, bias, mix, router, top_k, shift_state_pool=state,
+            cu_seqlens=cu, state_indices=slots, validated_metadata=ticket,
+            save_normalized=saved, quantize_fp8=True,
+        )
+        return result, ticket
+
+    current = torch.cuda.current_stream()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(current)
+    with torch.cuda.stream(stream):
+        launch()
+    current.wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        result, ticket = launch()
+
+    state.copy_(initial)
+    graph.replay()
+    expected = tuple(value.clone() for value in result)
+    assert (expected[3] > 0).all()
+    expected_state = state.clone()
+
+    def check_padding(start):
+        summed, normed, flat, weights, indices, fp8, scale = result
+        for value in (summed, normed, flat):
+            assert value[start:].isnan().all()
+        assert (weights[start:] == 0).all()
+        assert (indices[start:] == 0).all()
+        assert (fp8[start:].view(torch.uint8) == 0).all()
+        torch.testing.assert_close(scale[start:], torch.full_like(scale[start:], 1e-12 / 448), rtol=0, atol=0)
+
+    half = rows // 2
+    active_rows.fill_(half)
+    active_seqs.fill_(batch // 2)
+    cu[batch // 2 + 1:].fill_(-1)
+    slots[batch // 2:].fill_(-1)
+    state.copy_(initial)
+    saved.fill_(123)
+    graph.replay()
+    assert ticket._status().tolist() == [0, half, batch // 2]
+    for actual, reference in zip(result, expected, strict=True):
+        if actual.dtype == torch.float8_e4m3fn:
+            actual, reference = actual.view(torch.uint8), reference.view(torch.uint8)
+        assert torch.equal(actual[:half], reference[:half])
+    check_padding(half)
+    assert torch.equal(state[[3, 1]], expected_state[[3, 1]])
+    assert torch.equal(state[[0, 2, 4]], initial[[0, 2, 4]])
+    assert torch.equal(saved[:half], expected[1][:half])
+    assert (saved[half:] == 123).all()
+
+    slots[0] = state.shape[0]
+    state.copy_(initial)
+    saved.fill_(123)
+    graph.replay()
+    assert ticket._status()[0].item() != 0
+    check_padding(0)
+    assert torch.equal(state, initial)
+    assert (saved == 123).all()
+
+
+def test_cmix_moe_prefill_keeps_router_fp32_under_tf32_and_autocast(monkeypatch):
+    from flashrwkv2 import infer_cmix_moe_prep_varlen
+
+    torch.manual_seed(20261206)
+    rows, channels, experts, top_k = 37, 65, 28, 4
+    x = _bf16((rows, channels))
+    weight = torch.ones_like(x[0])
+    bias, mix = torch.zeros_like(x[0]), _bf16((channels,), 0.1)
+    router = torch.randn(experts, channels, device="cuda") * 0.03
+    state = torch.zeros_like(x[:1])
+    cu = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    slots = cu.new_zeros(1)
+    ticket = prepare_tmix_wkv7_recurrent_metadata(cu, slots, total_tokens=rows, state_pool_size=1, max_seqlen=rows)
+
+    def run():
+        return infer_cmix_moe_prep_varlen(
+            x, x, weight, bias, mix, router, top_k,
+            shift_state_pool=state, cu_seqlens=cu, state_indices=slots, validated_metadata=ticket,
+            quantize_fp8=True,
+        )
+
+    monkeypatch.setattr(torch.backends.cuda.matmul, "fp32_precision", "ieee")
+    _, _, _, expected_weights, expected_indices, _, _ = run()
+    state.zero_()
+    monkeypatch.setattr(torch.backends.cuda.matmul, "fp32_precision", "tf32")
+    with torch.autocast(device_type="cuda", dtype=torch.float16):
+        _, _, flat, weights, indices, quantized, scale = run()
+    assert torch.equal(indices, expected_indices)
+    torch.testing.assert_close(weights, expected_weights, atol=2e-6, rtol=2e-6)
+    absmax = flat.float().abs().amax(-1, keepdim=True).clamp_min(1e-12)
+    expected_scale = absmax / torch.full_like(absmax, 448.0)
+    expected_fp8 = (flat.float() / expected_scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+    assert torch.equal(scale, expected_scale)
+    assert torch.equal(quantized.view(torch.uint8), expected_fp8.view(torch.uint8))
+
+
+def test_cmix_moe_prefill_preserves_fp32_router_rank_with_legacy_tf32(monkeypatch):
+    from types import SimpleNamespace
+
+    from flashrwkv2 import infer_cmix_moe_prep_varlen
+
+    rows, channels, experts = 577, 129, 130
+    x = torch.linspace(-1, 1, channels, device="cuda", dtype=torch.bfloat16).repeat(rows, 1)
+    zero = torch.zeros_like(x[0])
+    router = torch.zeros((experts, channels), device="cuda", dtype=torch.float32)
+    router[-2, -1] = 0.25
+    router[-1, -1] = 0.25 + 2**-14
+    state = torch.zeros_like(x[:1])
+    cu = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    slots = cu.new_zeros(1)
+    ticket = prepare_tmix_wkv7_recurrent_metadata(cu, slots, total_tokens=rows, state_pool_size=1, max_seqlen=rows)
+
+    # Exercise legacy capability discovery while keeping the real CUDA matmul backend in TF32 mode.
+    matmul = torch.backends.cuda.matmul
+    if hasattr(matmul, "fp32_precision"):
+        monkeypatch.setattr(matmul, "fp32_precision", "tf32")
+    else:
+        monkeypatch.setattr(matmul, "allow_tf32", True)
+    monkeypatch.setattr(torch.backends.cuda, "matmul", SimpleNamespace(allow_tf32=True))
+    _, _, flat, weights, indices, _, _ = infer_cmix_moe_prep_varlen(
+        x, torch.zeros_like(x), torch.ones_like(zero), zero, zero, router, 1,
+        shift_state_pool=state, cu_seqlens=cu, state_indices=slots, validated_metadata=ticket,
+        norm_topk_prob=False,
+    )
+    assert torch.equal(indices, torch.full_like(indices, experts - 1))
+    expected = (flat[:, -1:].float() * router[-1, -1]).sigmoid()
+    torch.testing.assert_close(weights, expected, atol=1e-7, rtol=1e-7)
+
+
+@pytest.mark.cuda_graph
+@pytest.mark.parametrize(
+    ("rows", "deepembed", "rosa", "shared", "residual"),
+    ((1, False, False, True, False), (16, True, True, True, True),
+     (37, True, False, False, True), (64, False, True, False, False)),
+)
+def test_cmix_deepembed_rosa_epilogue_reference_and_graph(rows, deepembed, rosa, shared, residual):
+    from flashrwkv2 import infer_cmix_deepembed_rosa_epilogue_varlen
+
+    torch.manual_seed(20261202 + rows)
+    channels, rank, rosa_dim, vocab = 128, 16, 128, 13
+    routed = _bf16((rows, channels), 0.2)
+    shared_out = _bf16((rows, channels), 0.2) if shared else None
+    res = _bf16((rows, channels), 0.2) if residual else None
+    expected = routed if shared_out is None else (routed.float() + shared_out.float()).bfloat16()
+    options = {}
+    if deepembed:
+        normed = _bf16((rows, channels))
+        ids = torch.arange(rows, device="cuda", dtype=torch.int32 if rows <= 32 else torch.int64) % vocab
+        emb = _bf16((vocab, rank, rank) if rows <= 32 else (vocab, rank * rank), 0.1)
+        s1, s2 = _bf16((channels, rank), 0.1), _bf16((rank, channels), 0.1)
+        s0 = _bf16((channels,), 0.1) + 1
+        options.update(normed=normed, input_ids=ids, s_emb=emb, s1=s1, s2=s2, s0=s0)
+        p = (normed.float() @ s1.float()).bfloat16()
+        ss = torch.bmm(p[:, None, :].float(), emb[ids.long()].reshape(rows, rank, rank).float()).squeeze(1).bfloat16()
+        scale = ((ss.float() @ s2.float()).bfloat16().float() + s0.float()).bfloat16()
+        expected = (expected.float() * scale.float()).bfloat16()
+    if rosa:
+        tokens = torch.arange(rows, device="cuda", dtype=torch.int64 if rows <= 32 else torch.int32) % vocab
+        tokens[::2] = -(2**31)
+        if not deepembed:
+            tokens.fill_(-1)
+        rosa_emb = _bf16((vocab, rosa_dim), 0.2)
+        rosa_proj = _bf16((channels, rosa_dim), 0.1)
+        options.update(rosa_tokens=tokens, rosa_emb=rosa_emb, rosa_proj=rosa_proj)
+        projected = (rosa_emb[tokens.clamp_min(0).long()].float() @ rosa_proj.float().t()).bfloat16()
+        expected = (expected.float() + projected.masked_fill(tokens[:, None] < 0, 0).float()).bfloat16()
+    if res is not None:
+        expected = (expected.float() + res.float()).bfloat16()
+
+    def run():
+        return infer_cmix_deepembed_rosa_epilogue_varlen(routed, shared_out, residual=res, **options)
+
+    with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=rows > 32):
+        actual = run()
+    assert actual.dtype == torch.bfloat16 and actual.shape == routed.shape
+    assert_relative_rmse(actual, expected, tolerance=0.005)
+    if rows == 16:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run()
+        graph.replay()
+        assert torch.equal(actual, captured)
+    if rosa and not deepembed:
+        assert torch.equal(actual, routed)
+
+
+def test_cmix_epilogue_without_optional_inputs_returns_independent_output():
+    from flashrwkv2 import infer_cmix_deepembed_rosa_epilogue_varlen
+
+    routed = _bf16((2, 128))
+    output = infer_cmix_deepembed_rosa_epilogue_varlen(routed)
+    assert torch.equal(output, routed)
+    assert output.data_ptr() != routed.data_ptr()

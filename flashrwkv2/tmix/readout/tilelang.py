@@ -22,6 +22,16 @@ def _config_key(x, head_size):
     return (device_class(x.device), (rows, x.shape[-1]), x.dtype, head_size)
 
 
+@T.macro
+def _head_statistics(x, rkv, centered, square, mean, variance, scale, groups, head_size):
+    T.reduce_sum(x, mean, dim=1)
+    T.reduce_sum(rkv, scale, dim=1)
+    for group, d in T.Parallel(groups, head_size):
+        centered[group, d] = x[group, d] - mean[group] / head_size
+        square[group, d] = centered[group, d] * centered[group, d]
+    T.reduce_sum(square, variance, dim=1)
+
+
 @tilelang.jit(pass_configs={"tl.enable_fast_math": False}, out_idx=[8, 9], compile_flags=["--fmad=false"])
 def _forward(
     channels: int, head_size: int, eps: float, x_dtype: str,
@@ -67,12 +77,7 @@ def _forward(
                         T.cast(R[row, c], "float32") * T.cast(K[row, c], "float32")
                         * T.cast(RK[c], "float32")
                     )
-            T.reduce_sum(x, mean, dim=1)
-            T.reduce_sum(rkv, scale, dim=1)
-            for group, d in T.Parallel(rows_per_block, head_size):
-                centered[group, d] = x[group, d] - mean[group] / head_size
-                square[group, d] = centered[group, d] * centered[group, d]
-            T.reduce_sum(square, variance, dim=1)
+            _head_statistics(x, rkv, centered, square, mean, variance, scale, rows_per_block, head_size)
             if save_stats:
                 for group in T.Parallel(rows_per_block):
                     index = tile * rows_per_block + group
@@ -88,6 +93,84 @@ def _forward(
                         centered[group, d] * T.rsqrt(variance[group] / head_size + eps) * T.cast(Weight[c], "float32")
                         + T.cast(Bias[c], "float32") + scale[group] * T.cast(V[row, c], "float32")
                     ) * T.cast(Gate[row, c], "float32")
+
+    return kernel
+
+
+@tilelang.jit(
+    pass_configs={"tl.enable_fast_math": False, "tl.disable_vectorize_256": True},
+    compile_flags=["--fmad=false"],
+)
+def _fp8_forward(channels: int, head_size: int, eps: float, x_dtype: str, save_prelinear: bool):
+    from ..._internal.fp8 import quantize_row
+
+    rows = T.dynamic("rows")
+    padded_rows = T.dynamic("padded_rows")
+    heads = channels // head_size
+    groups = min(8, tilelang.next_power_of_2(heads))
+    row_width = tilelang.next_power_of_2(channels)
+    layout = T.Fragment(
+        (groups, head_size),
+        forward_thread_fn=lambda h, d: h * 32 + (d // 2) % 32,
+        forward_index_fn=lambda h, d: d // 64 * 2 + d % 2,
+    )
+
+    @T.prim_func
+    def kernel(
+        X: T.Tensor((rows, channels), x_dtype),
+        R: T.Tensor((rows, channels), T.bfloat16),
+        K: T.Tensor((rows, channels), T.bfloat16),
+        V: T.Tensor((rows, channels), T.bfloat16),
+        RK: T.Tensor((channels,), T.bfloat16),
+        Weight: T.Tensor((channels,), T.bfloat16),
+        Bias: T.Tensor((channels,), T.bfloat16),
+        Gate: T.Tensor((rows, channels), T.bfloat16),
+        Quantized: T.Tensor((padded_rows, channels), T.float8_e4m3fn),
+        Scales: T.Tensor((padded_rows, 1), T.float32),
+        Prelinear: T.Tensor((rows if save_prelinear else 0, channels), T.bfloat16),
+    ):
+        with T.Kernel(padded_rows, threads=groups * 32) as row:
+            x = T.alloc_fragment((groups, head_size), T.float32)
+            centered = T.alloc_fragment((groups, head_size), T.float32)
+            square = T.alloc_fragment((groups, head_size), T.float32)
+            rkv = T.alloc_fragment((groups, head_size), T.float32)
+            mean = T.alloc_fragment((groups,), T.float32)
+            variance = T.alloc_fragment((groups,), T.float32)
+            bonus = T.alloc_fragment((groups,), T.float32)
+            staged = T.alloc_shared((channels,), T.bfloat16)
+            values = T.alloc_fragment((row_width,), T.bfloat16)
+            T.annotate_layout({x: layout, centered: layout, square: layout, rkv: layout})
+
+            if row < rows:
+                for tile in T.serial(T.ceildiv(heads, groups)):
+                    for group, d in T.Parallel(groups, head_size):
+                        head = tile * groups + group
+                        c = head * head_size + d
+                        x[group, d], rkv[group, d] = 0, 0
+                        if head < heads:
+                            x[group, d] = X[row, c]
+                            rkv[group, d] = (
+                                T.cast(R[row, c], T.float32) * T.cast(K[row, c], T.float32)
+                                * T.cast(RK[c], T.float32)
+                            )
+                    _head_statistics(x, rkv, centered, square, mean, variance, bonus, groups, head_size)
+                    for group, d in T.Parallel(groups, head_size):
+                        head = tile * groups + group
+                        c = head * head_size + d
+                        if head < heads:
+                            staged[c] = (
+                                centered[group, d] * T.rsqrt(variance[group] / head_size + eps)
+                                * T.cast(Weight[c], T.float32) + T.cast(Bias[c], T.float32)
+                                + bonus[group] * T.cast(V[row, c], T.float32)
+                            ) * T.cast(Gate[row, c], T.float32)
+                T.sync_threads()
+                for c in T.Parallel(row_width):
+                    values[c] = T.if_then_else(c < channels, staged[c], 0)
+                    if save_prelinear and c < channels:
+                        Prelinear[row, c] = values[c]
+            else:
+                T.clear(values)
+            quantize_row(values, Quantized, Scales, row, channels)
 
     return kernel
 
@@ -282,6 +365,23 @@ def readout(
     eps: float = 64e-5,
 ) -> torch.Tensor:
     """Compute BF16 preprojection readout with FP32 head ln and RKV res."""
+    args = _readout_args(x, r, k, v, r_k, ln_weight, ln_bias, gate, head_size, eps)
+    return _run_readout(args, head_size, eps).view_as(x)
+
+
+def _run_readout(args, head_size, eps):
+    if torch.compiler.is_compiling():
+        save = torch.is_grad_enabled() and any(t.requires_grad for t in args)
+        output, _ = _compiled_readout(*args, head_size, float(eps), save)
+    elif torch.is_grad_enabled() and any(t.requires_grad for t in args):
+        output = _Readout.apply(*args, head_size, float(eps))
+    else:
+        group = _readout_group(*args, head_size, eps)
+        output, _ = _prepared_forward(args[0], head_size, float(eps), False, group)(*args)
+    return output
+
+
+def _readout_args(x, r, k, v, r_k, ln_weight, ln_bias, gate, head_size, eps):
     if head_size not in (64, 128, 256) or x.ndim < 2 or x.numel() == 0 or x.shape[-1] % head_size:
         raise ValueError("readout expects nonempty [..., C] with head_size 64, 128, or 256")
     rows = (r, k, v, gate)
@@ -299,16 +399,40 @@ def readout(
     if not math.isfinite(eps) or eps <= 0:
         raise ValueError("eps must be finite and positive")
     c = x.shape[-1]
-    args = (
+    return (
         x.view(-1, c), r.view(-1, c), k.view(-1, c), v.view(-1, c),
         r_k.view(c), ln_weight.view(c), ln_bias.view(c), gate.view(-1, c),
     )
-    if torch.compiler.is_compiling():
-        save = torch.is_grad_enabled() and any(t.requires_grad for t in args)
-        output, _ = _compiled_readout(*args, head_size, float(eps), save)
-    elif torch.is_grad_enabled() and any(t.requires_grad for t in args):
-        output = _Readout.apply(*args, head_size, float(eps))
+
+
+def readout_fp8(
+    x, r, k, v, r_k, ln_weight, ln_bias, gate, weight, weight_scale, head_size, w8a16_max_tokens,
+    lora_a, lora_b, lora_scale, use_nora,
+):
+    from ..._internal.fp8 import use_w8a16, validate_weight, w8a8_linear, w8a16_linear
+    from ..._internal.linear import adapter_linear, check_adapter_parameters
+
+    eps = 64e-5
+    args = _readout_args(x, r, k, v, r_k, ln_weight, ln_bias, gate, head_size, eps)
+    rows, channels = x.shape
+    validate_weight(weight, weight_scale, x, "output_weight")
+    lora_scale = check_adapter_parameters(lora_a, lora_b, lora_scale, weight, x.device)
+    if use_w8a16(rows, w8a16_max_tokens):
+        prelinear = _run_readout(args, head_size, eps)
+        base = w8a16_linear(prelinear, weight, weight_scale)
     else:
-        group = _readout_group(*args, head_size, eps)
-        output, _ = _prepared_forward(x, head_size, float(eps), False, group)( *args)
-    return output.view_as(x)
+        padded_rows = (rows + 15) // 16 * 16
+        quantized = x.new_empty((padded_rows, channels), dtype=torch.float8_e4m3fn)
+        scales = x.new_empty((padded_rows, 1), dtype=torch.float32)
+        save_prelinear = lora_a is not None
+        prelinear = x.new_empty((rows if save_prelinear else 0, channels), dtype=torch.bfloat16)
+        _fp8_forward(channels, head_size, eps, str(x.dtype).split(".")[-1], save_prelinear)(
+            *args, quantized, scales, prelinear,
+        )
+        base = w8a8_linear(quantized, scales, weight, weight_scale, rows)
+
+    if lora_a is None:
+        return base
+    return adapter_linear(
+        prelinear, weight, lora_a, lora_b, lora_scale, use_nora, base_result=base, _validated=True,
+    )
