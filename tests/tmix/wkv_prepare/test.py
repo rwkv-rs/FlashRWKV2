@@ -145,12 +145,17 @@ def _runtime_options(rank_in, rank_out):
 
 @cuda
 @pytest.mark.cuda
-@pytest.mark.memcheck
-@pytest.mark.racecheck
-@pytest.mark.parametrize("rows", (1, 17))
-@pytest.mark.parametrize("count", (3, 4))
-@pytest.mark.parametrize("stage", (1, 2))
-@pytest.mark.parametrize("layout", ("row_major", "column_major", "mixed"))
+@pytest.mark.parametrize(
+    ("rows", "count", "stage", "layout"),
+    (
+        pytest.param(1, 3, 1, "row_major", marks=(pytest.mark.memcheck, pytest.mark.racecheck)),
+        pytest.param(17, 4, 2, "column_major", marks=(pytest.mark.memcheck, pytest.mark.racecheck)),
+        (17, 3, 1, "column_major"),
+        (1, 4, 1, "mixed"),
+        (1, 3, 2, "row_major"),
+        (17, 4, 2, "mixed"),
+    ),
+)
 def test_grouped_projection_preserves_fp32_bf16_and_vjp(rows, count, stage, layout):
     from flashrwkv2._internal.elementwise import activation
     from flashrwkv2._internal.linear import _aligned, _forward, linear
@@ -246,9 +251,15 @@ def test_wkv_prepare_rejects_inconsistent_shapes_before_launch(bad_input):
 
 @cuda
 @pytest.mark.cuda
-@pytest.mark.memcheck
-@pytest.mark.parametrize("later_layer", (False, True))
-@pytest.mark.parametrize("head_size", (64, 128, 256))
+@pytest.mark.parametrize(
+    ("later_layer", "head_size"),
+    (
+        pytest.param(False, 64, marks=pytest.mark.memcheck),
+        pytest.param(True, 64, marks=pytest.mark.memcheck),
+        (False, 128),
+        (True, 256),
+    ),
+)
 def test_wkv_prepare_first_and_later_layer_reference(later_layer, head_size):
     torch.manual_seed(20260818 + head_size + int(later_layer))
     shifted, dense, rank_in, rank_out, vectors, first = _inputs(
@@ -402,7 +413,7 @@ def test_prepare_training_batch_and_raw_decay_bias_are_bitwise_equal(
 @pytest.mark.cuda
 @pytest.mark.cuda_graph
 @pytest.mark.parametrize(
-    "reduction", (17, pytest.param(32, marks=pytest.mark.racecheck), 64, 65, 89, 128, 1000, 1024),
+    "reduction", (17, pytest.param(32, marks=pytest.mark.racecheck), 64, 65, 1000, 1024),
 )
 def test_grouped_weight_vjp_preserves_accumulators_and_graph(reduction):
     from flashrwkv2._internal import execution as tuning

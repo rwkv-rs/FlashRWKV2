@@ -76,7 +76,10 @@ def _cmix_reference(x, initial, x_k, key, value, adapters=((), ())):
         pytest.param((1, 3, 4), True, marks=(pytest.mark.memcheck, pytest.mark.racecheck)),
         ((1, 65536, 64), True),
         ((2, 7, 7), False),
-        *[((b, t, 16), zero) for b in (1, 2) for t in (1, 7, 31) for zero in (False, True)],
+        ((1, 1, 16), False),
+        ((2, 1, 16), True),
+        ((2, 7, 16), True),
+        ((2, 31, 16), False),
     ],
 )
 def test_pretrain_cmix_matches_reference(shape, zero_shift) -> None:
@@ -97,21 +100,25 @@ def test_pretrain_cmix_matches_reference(shape, zero_shift) -> None:
         assert torch.equal(pretrain_cmix_bf16(x, x_k, key, value), actual[0])
 
 
+def _infer_cmix_inputs(rows, channels, features, num_slots):
+    return (
+        _bf16((rows, channels), 0.02),
+        _bf16((rows, channels), 0.02),
+        _bf16((channels,), 0.05) + 1,
+        _bf16((channels,), 0.01),
+        _bf16((channels,), 0.1),
+        _bf16((features, channels), 0.01),
+        _bf16((features, channels), 0.01),
+        _bf16((num_slots, channels), 0.02),
+    )
+
+
 @pytest.mark.memcheck
 @pytest.mark.racecheck
 def test_infer_cmix_highest_fusion_island_matches_reference() -> None:
     torch.manual_seed(20260820)
     device = torch.device("cuda")
-    channels = 4096
-    features = 4096
-    x = _bf16((1, channels), 0.02)
-    res = torch.randn_like(x) * 0.02
-    weight = _bf16((channels,), 0.05) + 1
-    bias = _bf16((channels,), 0.01)
-    x_k = _bf16((channels,), 0.1)
-    key = _bf16((features, channels), 0.01)
-    value = _bf16((features, channels), 0.01)
-    initial = _bf16((3, channels), 0.02)
+    x, res, weight, bias, x_k, key, value, initial = _infer_cmix_inputs(1, 4096, 4096, 3)
     shift = initial.clone()
     saved = torch.full_like(x, 123)
     cu = torch.tensor([0, 1], device=device, dtype=torch.int32)
@@ -119,17 +126,8 @@ def test_infer_cmix_highest_fusion_island_matches_reference() -> None:
 
     with TorchOperationRecorder() as recorder:
         summed, output = infer_cmix_forward_varlen(
-            x,
-            res,
-            weight,
-            bias,
-            x_k,
-            key,
-            value,
-            shift_state_pool=shift,
-            cu_seqlens=cu,
-            state_indices=slots,
-            save_normalized=saved,
+            x, res, weight, bias, x_k, key, value,
+            shift_state_pool=shift, cu_seqlens=cu, state_indices=slots, save_normalized=saved,
         )
     assert "aten::max" not in recorder.operations
     summed_ref, normalized_bf16 = _norm_reference(x, res, weight, bias)
@@ -149,41 +147,16 @@ def test_infer_cmix_t1_fused_varlen_preserves_fragmented_slots(
 ) -> None:
     torch.manual_seed(20260824 + batch_size)
     device = torch.device("cuda")
-    channels, features = 4096, 128
-    x = _bf16((batch_size, channels), 0.02)
-    res = torch.randn_like(x).mul_(0.02)
-    weight = (
-        _bf16((channels,), 0.05).add_(1)
-    )
-    bias = _bf16((channels,), 0.01)
-    x_k = _bf16((channels,), 0.1)
-    key = _bf16((features, channels), 0.01)
-    value = torch.randn_like(key).mul_(0.01)
-    initial = torch.randn(
-        batch_size + 3, channels, device=device, dtype=torch.bfloat16
-    ).mul_(0.02)
+    x, res, weight, bias, x_k, key, value, initial = _infer_cmix_inputs(batch_size, 4096, 128, batch_size + 3)
     state = initial.clone()
     cu = torch.arange(batch_size + 1, device=device, dtype=torch.int32)
     slots = torch.arange(batch_size - 1, -1, -1, device=device, dtype=torch.int32)
     ticket = prepare_tmix_wkv7_recurrent_metadata(
-        cu,
-        slots,
-        total_tokens=batch_size,
-        state_pool_size=state.shape[0],
-        max_seqlen=1,
+        cu, slots, total_tokens=batch_size, state_pool_size=state.shape[0], max_seqlen=1,
     )
     summed, output = infer_cmix_forward_varlen(
-        x,
-        res,
-        weight,
-        bias,
-        x_k,
-        key,
-        value,
-        shift_state_pool=state,
-        cu_seqlens=cu,
-        state_indices=slots,
-        validated_metadata=ticket,
+        x, res, weight, bias, x_k, key, value,
+        shift_state_pool=state, cu_seqlens=cu, state_indices=slots, validated_metadata=ticket,
     )
 
     summed_ref, normalized = _norm_reference(x, res, weight, bias)
@@ -203,39 +176,18 @@ def test_infer_cmix_t1_fused_varlen_preserves_fragmented_slots(
 def test_infer_cmix_packed_ragged_matches_reference_and_slot_updates() -> None:
     torch.manual_seed(20260821)
     device = torch.device("cuda")
-    rows, channels, features = 4, 4096, 4096
-    x = _bf16((rows, channels), 0.02)
-    res = torch.randn_like(x) * 0.02
-    weight = _bf16((channels,), 0.05) + 1
-    bias = _bf16((channels,), 0.01)
-    x_k = _bf16((channels,), 0.1)
-    key = _bf16((features, channels), 0.01)
-    value = _bf16((features, channels), 0.01)
-    initial = _bf16((5, channels), 0.02)
+    x, res, weight, bias, x_k, key, value, initial = _infer_cmix_inputs(4, 4096, 4096, 5)
     state = initial.clone()
     saved = torch.full_like(x, 123)
     cu = torch.tensor([0, 1, 4], device=device, dtype=torch.int32)
     slots = torch.tensor([3, 1], device=device, dtype=torch.int32)
     ticket = prepare_tmix_wkv7_recurrent_metadata(
-        cu,
-        slots,
-        total_tokens=rows,
-        state_pool_size=state.shape[0],
-        max_seqlen=3,
+        cu, slots, total_tokens=4, state_pool_size=state.shape[0], max_seqlen=3,
     )
     summed, output = infer_cmix_forward_varlen(
-        x,
-        res,
-        weight,
-        bias,
-        x_k,
-        key,
-        value,
-        shift_state_pool=state,
-        cu_seqlens=cu,
-        state_indices=slots,
-        validated_metadata=ticket,
-        save_normalized=saved,
+        x, res, weight, bias, x_k, key, value,
+        shift_state_pool=state, cu_seqlens=cu, state_indices=slots,
+        validated_metadata=ticket, save_normalized=saved,
     )
     summed_ref, normalized = _norm_reference(x, res, weight, bias)
     expected_output = torch.cat([

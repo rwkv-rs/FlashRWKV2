@@ -85,6 +85,22 @@ def infer_cmix_forward_varlen(
     return residual, _project(mixed, key_weight, value_weight, adapters)
 
 
+def _tokenshift_rows(
+    x: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    label: str,
+) -> tuple[torch.Tensor, torch.Tensor, bool]:
+    if cu_seqlens is not None:
+        return x, cu_seqlens, True
+    if x.ndim != 3:
+        raise ValueError(f"{label} without cu_seqlens requires x [B,T,C]")
+    if not x.is_contiguous():
+        raise ValueError(f"{label} requires contiguous x")
+    batch, length, channels = x.shape
+    cu = torch.arange(batch + 1, device=x.device, dtype=torch.int32) * length
+    return x.view(batch * length, channels), cu, False
+
+
 def pretrain_cmix_bf16(
     x: torch.Tensor,
     x_k: torch.Tensor,
@@ -106,14 +122,7 @@ def pretrain_cmix_bf16(
     """Differentiable BF16 ChannelMix on dense ``[B,T,C]`` or packed ``[N,C]`` rows (``value_weight: [C,F]``)."""
     from ..tmix.tokenshift.tilelang import tokenshift
 
-    packed = cu_seqlens is not None
-    rows = x
-    if cu_seqlens is None:
-        if x.ndim != 3:
-            raise ValueError("CMix training input must have shape [B,T,C]")
-        batch, tokens, _ = x.shape
-        cu_seqlens = torch.arange(batch + 1, device=x.device, dtype=torch.int32) * tokens
-        rows = x.flatten(0, -2)
+    rows, cu_seqlens, packed = _tokenshift_rows(x, cu_seqlens, "CMix training")
     adapters = _check_projection(
         rows, key_weight, value_weight,
         adapters=(
@@ -137,17 +146,7 @@ def pretrain_cmix_tokenshift_bf16(
     """Differentiable one-way TokenShift on dense ``[B,T,C]`` or packed ``[N,C]`` rows."""
     from ..tmix.tokenshift.tilelang import tokenshift
 
-    packed = cu_seqlens is not None
-    if packed:
-        rows = x
-    else:
-        if x.ndim != 3:
-            raise ValueError("CMix TokenShift without cu_seqlens requires x [B,T,C]")
-        if not x.is_contiguous():
-            raise ValueError("CMix TokenShift requires contiguous x")
-        batch, length, channels = x.shape
-        cu_seqlens = torch.arange(batch + 1, device=x.device, dtype=torch.int32) * length
-        rows = x.view(batch * length, channels)
+    rows, cu_seqlens, packed = _tokenshift_rows(x, cu_seqlens, "CMix TokenShift")
     (mixed,), final = tokenshift(rows, (x_k,), cu_seqlens, initial_shift, _check_cu=packed)
     mixed = mixed.view_as(x)
     return (mixed, final) if return_final_state else mixed

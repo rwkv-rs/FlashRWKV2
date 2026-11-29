@@ -12,7 +12,7 @@ from ..._internal.linear import _aligned
 
 @tilelang.jit(pass_configs={"tl.enable_fast_math": False})
 def _forward_kernel(channels: int):
-    rows = T.symbolic("rows")
+    rows = T.dynamic("rows")
 
     @T.prim_func
     def kernel(
@@ -40,7 +40,7 @@ def _forward_kernel(channels: int):
 
 @tilelang.jit(pass_configs={"tl.enable_fast_math": False})
 def _backward_kernel(channels: int, need_bias: bool):
-    rows = T.symbolic("rows")
+    rows = T.dynamic("rows")
     block_r, block_c = 32, min(128, 1 << (channels - 1).bit_length())
     partial_shape = (T.ceildiv(rows, block_r), channels) if need_bias else (0,)
 

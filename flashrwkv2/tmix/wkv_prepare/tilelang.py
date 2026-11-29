@@ -496,34 +496,26 @@ def _compiled_group(*key):
 
 def _group_call(xs, weights, kinds, biases, raw_mode, config, dynamic_k=False):
     count = len(xs)
-    automatic = config is None
-    aligned_k = xs[0].shape[1] % 32 == 0
-    fixed = None
-    if automatic:
+    channels = tuple(x.shape[1] for x in xs)
+    outputs = tuple(w.shape[0] for w in weights)
+    aligned_k = channels[0] % 32 == 0
+    if config is None:
         fixed = (
             _projection_config(
                 xs[0].shape[0],
                 None,
-                tuple(w.shape[0] for w in weights),
+                outputs,
                 xs[0].device,
                 aligned_k=aligned_k,
             )
             if dynamic_k
             else _fixed_projection_config(xs, weights)
         )
-
         config = _GROUP_CONFIGS.get(_group_key(xs, weights, kinds, biases), fixed)
         if config is None:
-            config = _projection_config(
-                xs[0].shape[0],
-                tuple(x.shape[1] for x in xs),
-                tuple(w.shape[0] for w in weights),
-                xs[0].device,
-            )
+            config = _projection_config(xs[0].shape[0], channels, outputs, xs[0].device)
     input_major = all(w.stride(0) == 1 for w in weights)
     physical = tuple(w.t() if input_major else w for w in weights)
-    channels = tuple(x.shape[1] for x in xs)
-    outputs = tuple(w.shape[0] for w in weights)
     strides = tuple(w.stride() for w in physical)
     flags = tuple(bias is not None for bias in biases)
     pad = 4 - count

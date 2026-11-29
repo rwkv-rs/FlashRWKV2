@@ -12,7 +12,7 @@ from ..._internal.linear import _aligned
 
 @tilelang.jit(pass_configs={"tl.enable_fast_math": False})
 def _prepare_kernel(channels: int, head_size: int):
-    rows = T.symbolic("rows")
+    rows = T.dynamic("rows")
     heads = channels // head_size
 
     @T.prim_func
@@ -54,7 +54,7 @@ def _prepare_kernel(channels: int, head_size: int):
 
 @tilelang.jit(pass_configs={"tl.enable_fast_math": False})
 def _backward_kernel(channels: int, head_size: int, need_ks: bool, need_ka: bool):
-    rows = T.symbolic("rows")
+    rows = T.dynamic("rows")
     heads = channels // head_size
     blocks = T.ceildiv(rows, 32)
 

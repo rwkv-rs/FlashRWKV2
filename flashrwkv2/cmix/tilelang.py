@@ -7,7 +7,7 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from .._internal.elementwise import sum_partials
-from .._internal.linear import _aligned, linear, linear_input_vjp, linear_weight_vjp_fp32
+from .._internal.linear import _aligned, linear_input_vjp, linear_weight_vjp_fp32
 from .._internal.linear import _forward as _linear_forward
 
 _PASSES = {
@@ -21,15 +21,10 @@ _WEIGHT_COPY_ROWS = 256
 _ROSA_WEIGHT_COPY_ROWS = 128
 
 
-def _base_value(routed, shared, has_shared, row, col):
-    value = T.cast(routed[row, col], T.float32)
-    if has_shared:
-        value = T.cast(T.cast(T.ieee_add(value, T.cast(shared[row, col], T.float32)), T.bfloat16), T.float32)
-    return value
-
-
 def _scale_grad(routed, shared, dy, has_shared, row, col):
-    base = _base_value(routed, shared, has_shared, row, col)
+    base = T.cast(routed[row, col], T.float32)
+    if has_shared:
+        base = T.cast(T.cast(T.ieee_add(base, T.cast(shared[row, col], T.float32)), T.bfloat16), T.float32)
     return T.cast(T.ieee_mul(T.cast(dy[row, col], T.float32), base), T.bfloat16)
 
 
@@ -402,8 +397,8 @@ def _rows(tensor):
     return _kernel_input(tensor.reshape(-1, tensor.shape[-1]))
 
 
-def _use_deepembed_projection_tiles(rows, rank):
-    return rows.shape[0] in (4096, 8192) and rows.shape[1] == 4096 and rank == 16
+def _deepembed_projection_config(rows, channels, rank):
+    return (32, 16, 2, 128) if rows >= 1024 and channels % 128 == 0 and rank <= 16 else None
 
 
 def _forward(routed, shared, normed, ids, s_emb, s1, s2, s0, rosa_ids, rosa_emb, rosa_proj, res):
@@ -417,10 +412,10 @@ def _forward(routed, shared, normed, ids, s_emb, s1, s2, s0, rosa_ids, rosa_emb,
         return routed.clone(), p, ss
     if rank:
         normed_rows = _rows(normed)
-        if _use_deepembed_projection_tiles(normed_rows, rank):
-            p = _linear_forward(normed_rows, s1.t(), None, torch.bfloat16, (32, 16, 2, 128))
-        else:
-            p = linear(normed_rows, s1.t())
+        p = _linear_forward(
+            normed_rows, s1.t(), None, torch.bfloat16,
+            _deepembed_projection_config(*normed_rows.shape, rank),
+        )
         ss = torch.empty_like(p)
         _deepembed_lookup(rank, s_emb.shape[0], _id_dtype(ids))(
             p, _kernel_input(ids.reshape(-1)), _kernel_input(s_emb).view(-1, rank, rank),
@@ -511,7 +506,12 @@ def _vjp(dy, saved, needed):
                 dnormed = linear_input_vjp(dp, s1.t()).view_as(normed)
             if needed[5]:
                 normed_rows = _rows(normed)
-                if _use_deepembed_projection_tiles(normed_rows, rank):
+                if (
+                    normed_rows.shape[0] >= 1024
+                    and normed_rows.shape[0] % 128 == 0
+                    and normed_rows.shape[1] % 64 == 0
+                    and rank <= 16
+                ):
                     d_s1 = _linear_forward(
                         dp.t().contiguous(), normed_rows.t(), None, s1.dtype, (16, 64, 2, 128),
                     ).t().contiguous()
@@ -522,7 +522,7 @@ def _vjp(dy, saved, needed):
         vocab, dim = rosa_emb.shape
         if needed[9]:
             accum = rosa_emb.new_zeros(rosa_emb.shape, dtype=torch.float32)
-            if dy.shape == (4096, 4096) and dim == 128:
+            if 1024 <= dy.shape[0] <= 4096 and dy.shape[1] % 64 == 0 and dim == 128:
                 hidden_grad = _linear_forward(dy, _kernel_input(rosa_proj).t(), None, dy.dtype, (16, 128, 2, 64))
             else:
                 hidden_grad = linear_input_vjp(dy, rosa_proj)
