@@ -32,7 +32,7 @@ def _torch_linear(x, weight, a=None, b=None):
 
 def benchmark_rwkv7s(args):
     from flashrwkv2.cmix import (
-        pretrain_cmix_deepembed_rosa_epilogue_bf16,
+        pretrain_cmix_deepembed_rosa_bf16,
         pretrain_cmix_tokenshift_bf16,
     )
 
@@ -78,7 +78,7 @@ def benchmark_rwkv7s(args):
         upstream = torch.randn_like(routed)
 
         def fused():
-            return pretrain_cmix_deepembed_rosa_epilogue_bf16(
+            return pretrain_cmix_deepembed_rosa_bf16(
                 routed, shared, normed=normed, input_ids=ids,
                 s_emb=s_emb, s1=s1, s2=s2, s0=s0,
                 rosa_tokens=rosa_ids, rosa_emb=rosa_emb, rosa_proj=rosa_proj,
@@ -93,7 +93,7 @@ def benchmark_rwkv7s(args):
             out = out + (rosa_hidden @ rosa_proj.t()) * (rosa_ids >= 0).unsqueeze(-1)
             return out + res
 
-        name = "pretrain_cmix_deepembed_rosa_epilogue_bf16"
+        name = "pretrain_cmix_deepembed_rosa_bf16"
 
     return {
         "operator": name,

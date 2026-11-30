@@ -16,8 +16,8 @@ from flashrwkv2.tmix.wkv_prepare import (
 )
 
 
-def benchmark_controls(args):
-    from flashrwkv2.tmix.wkv_prepare import pretrain_tmix_wkv_prepare_controls_bf16
+def benchmark_from_kv(args):
+    from flashrwkv2.tmix.wkv_prepare import pretrain_tmix_wkv_prepare_from_kv_bf16
 
     torch.manual_seed(args.seed)
     channels = args.channels
@@ -36,8 +36,8 @@ def benchmark_controls(args):
     inputs = (*required, *later_layer.values())
     upstream = tuple(torch.randn_like(key) for _ in range(7))
 
-    def controls():
-        return pretrain_tmix_wkv_prepare_controls_bf16(
+    def from_kv():
+        return pretrain_tmix_wkv_prepare_from_kv_bf16(
             *required, **later_layer, head_size=args.head_size,
         )
 
@@ -56,7 +56,7 @@ def benchmark_controls(args):
         return decay, modulated_key, blended, negative_direction, scaled_direction, gate, v_first
 
     return {
-        "operator": "pretrain_tmix_wkv_prepare_controls_bf16",
+        "operator": "pretrain_tmix_wkv_prepare_from_kv_bf16",
         "gpu": torch.cuda.get_device_name(),
         "tokens": args.tokens,
         "channels": channels,
@@ -64,7 +64,7 @@ def benchmark_controls(args):
         "head_size": args.head_size,
         "later_layer": True,
         "seed": args.seed,
-        "tilelang": measure_training_cuda(controls, inputs, upstream, timing_mode=args.timing_mode),
+        "tilelang": measure_training_cuda(from_kv, inputs, upstream, timing_mode=args.timing_mode),
         "torch": measure_training_cuda(eager, inputs, upstream, timing_mode=args.timing_mode),
     }
 
@@ -274,7 +274,7 @@ def main():
                         help="independent w,a,g,v ranks")
     parser.add_argument("--head-size", type=int, choices=(64, 128, 256), default=64)
     parser.add_argument("--adapter-rank", type=int, default=0)
-    parser.add_argument("--operator", choices=("infer", "pretrain", "controls"))
+    parser.add_argument("--operator", choices=("infer", "pretrain", "from-kv"))
     parser.add_argument("--backward", action="store_true")
     parser.add_argument("--later-layer", action="store_true")
     parser.add_argument("--tune", action="store_true")
@@ -291,14 +291,14 @@ def main():
     args = parser.parse_args()
     if args.ranks is not None and (len(args.ranks) != 4 or any(size <= 0 for size in args.ranks)):
         parser.error("--ranks requires four positive integers: w,a,g,v")
-    if args.operator == "controls" and (
+    if args.operator == "from-kv" and (
         args.implementation != "tilelang" or args.tune or args.adapter_rank or args.sweep
     ):
-        parser.error("--operator controls benchmarks preprojected, later-layer training")
+        parser.error("--operator from-kv benchmarks preprojected, later-layer training")
     if args.timing_mode == "graph":
         torch.cuda.set_stream(torch.cuda.Stream())
-    if args.operator == "controls":
-        print(json.dumps(benchmark_controls(args)))
+    if args.operator == "from-kv":
+        print(json.dumps(benchmark_from_kv(args)))
         return
     cases = [(args.tokens, args.channels, args.rank)]
     if args.sweep:

@@ -96,7 +96,7 @@ def pretrain_tmix_wkv_prepare_bf16(
     )
 
 
-def pretrain_tmix_wkv_prepare_controls_bf16(
+def pretrain_tmix_wkv_prepare_from_kv_bf16(
     key: torch.Tensor,
     value: torch.Tensor,
     x_w: torch.Tensor,
@@ -120,8 +120,9 @@ def pretrain_tmix_wkv_prepare_controls_bf16(
     v2: torch.Tensor | None = None,
     head_size: int = 64,
 ) -> tuple[torch.Tensor, ...]:
-    """Prepare WKV7 controls from external K/V projections and training ``[in,out]`` weights.
+    """Differentiable WKV7 preparation from preprojected ``key`` and ``value`` (no R/K/V dense projections).
 
+    Computes WAG/WAGV low-rank branches, VRes, and KK/A preparation using training ``[in,out]`` weights.
     Returns ``(decay_logits, key, value, recurrent_a, recurrent_b, gate, v_first)``.
     Later layers pass the first-layer value with shifted ``x_v`` and all VRes weights.
     First layers omit ``v_first``, ``x_v``, and all VRes weights.
@@ -168,9 +169,9 @@ def pretrain_tmix_wkv_prepare_controls_bf16(
     if any(not t.is_contiguous() for t in (*activations, *vectors)):
         raise ValueError("WKV control activations, biases, and scales must be contiguous")
 
-    from .tilelang import prepare_controls
+    from .tilelang import prepare_from_kv
 
-    return prepare_controls(
+    return prepare_from_kv(
         key, value, x_w, x_a, x_g, w1.t(), w2.t(), a1.t(), a2.t(), g1.t(), g2.t(),
         w0=w0, a0=a0, k_k=k_k, k_a=k_a, x_v=x_v, v_first=v_first, v0=v0,
         v1=None if v1 is None else v1.t(), v2=None if v2 is None else v2.t(), head_size=head_size,
@@ -180,5 +181,5 @@ def pretrain_tmix_wkv_prepare_controls_bf16(
 __all__ = [
     "infer_tmix_wkv_prepare_forward_varlen",
     "pretrain_tmix_wkv_prepare_bf16",
-    "pretrain_tmix_wkv_prepare_controls_bf16",
+    "pretrain_tmix_wkv_prepare_from_kv_bf16",
 ]

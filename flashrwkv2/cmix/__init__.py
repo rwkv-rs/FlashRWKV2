@@ -152,7 +152,7 @@ def pretrain_cmix_tokenshift_bf16(
     return (mixed, final) if return_final_state else mixed
 
 
-def pretrain_cmix_deepembed_rosa_epilogue_bf16(
+def pretrain_cmix_deepembed_rosa_bf16(
     routed_out: torch.Tensor,
     shared_out: torch.Tensor | None = None,
     *,
@@ -167,7 +167,7 @@ def pretrain_cmix_deepembed_rosa_epilogue_bf16(
     rosa_proj: torch.Tensor | None = None,
     residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply the RWKV-7S CMix training epilogue with BF16 rounding at each model boundary."""
+    """Apply RWKV-7S DeepEmbed + ROSA (+ optional shared/residual) with BF16 rounding at each boundary."""
     shape = routed_out.shape
     if routed_out.ndim not in (2, 3) or shape[-1] == 0:
         raise ValueError("routed_out must have shape [B,T,C] or [N,C] with positive C")
@@ -209,14 +209,14 @@ def pretrain_cmix_deepembed_rosa_epilogue_bf16(
     if shared_out is None and normed is None and rosa_tokens is None and residual is None:
         return routed_out.clone()
 
-    from .tilelang import deepembed_rosa_epilogue
+    from .tilelang import deepembed_rosa
 
-    return deepembed_rosa_epilogue(routed_out, shared_out, *deep, *rosa, residual)
+    return deepembed_rosa(routed_out, shared_out, *deep, *rosa, residual)
 
 
 __all__ = [
     "infer_cmix_forward_varlen",
     "pretrain_cmix_bf16",
-    "pretrain_cmix_deepembed_rosa_epilogue_bf16",
+    "pretrain_cmix_deepembed_rosa_bf16",
     "pretrain_cmix_tokenshift_bf16",
 ]

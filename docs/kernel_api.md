@@ -25,13 +25,13 @@ All root-exported operators can be imported directly from `flashrwkv2` (e.g., `f
 - [Training Operators](#training)
   - [TMix TokenShift](#pretrain_tmix_tokenshift_bf16)
   - [TMix WKV Prepare](#pretrain_tmix_wkv_prepare_bf16)
-  - [TMix WKV Controls](#pretrain_tmix_wkv_prepare_controls_bf16)
+  - [TMix WKV Prepare from K/V](#pretrain_tmix_wkv_prepare_from_kv_bf16)
   - [TMix WKV7 Recurrence](#pretrain_tmix_wkv7_recurrent_bf16)
   - [RL / Infinite-Context WKV7 Recurrence](#rl_infctx_tmix_wkv7_recurrent_bf16)
   - [TMix Readout](#pretrain_tmix_readout_bf16)
   - [CMix (ChannelMix)](#pretrain_cmix_bf16)
   - [CMix TokenShift](#pretrain_cmix_tokenshift_bf16)
-  - [CMix DeepEmbed and ROSA](#pretrain_cmix_deepembed_rosa_epilogue_bf16)
+  - [CMix DeepEmbed and ROSA](#pretrain_cmix_deepembed_rosa_bf16)
   - [LM Head Linear](#pretrain_head_linear_bf16)
   - [Chunked LM Head Cross-Entropy](#pretrain_head_ce_bf16)
   - [L2Wrap Cross-Entropy](#pretrain_l2wrap_ce_bf16)
@@ -690,16 +690,16 @@ Differentiable WKV preparation matching inference bitwise at every BF16 edge.
 
 ---
 
-### `pretrain_tmix_wkv_prepare_controls_bf16`
+### `pretrain_tmix_wkv_prepare_from_kv_bf16`
 
 ```python
-pretrain_tmix_wkv_prepare_controls_bf16(
+pretrain_tmix_wkv_prepare_from_kv_bf16(
     key, value, x_w, x_a, x_g, w0, w1, w2, a0, a1, a2, g1, g2, k_k, k_a,
     *, x_v=None, v_first=None, v0=None, v1=None, v2=None, head_size=64,
 ) -> tuple[torch.Tensor, ...]
 ```
 
-Prepares WKV controls from preprojected `key` and `value`. Callers can apply their own R/K/V projections, including TransformerEngine quantized linears, and pass receptance directly to the recurrence.
+Runs WKV7 preparation (WAG/WAGV low-rank branches, VRes, and KK/A preparation) from preprojected `key` and `value`, omitting the dense R/K/V projections so callers can supply their own projections (such as TransformerEngine quantized linears) and pass receptance directly to the recurrence.
 
 - `key`, `value`, `x_w`, `x_a`, and `x_g` are contiguous CUDA BF16 tensors of the same shape `[B, T, C]` or `[N, C]`. The low-rank matrices use training layout `[C, R]` and `[R, C]`, with independent ranks for each control. Bias and key-control vectors have shape `[C]`. `head_size` is `64`, `128`, or `256` and must divide `C`.
 - For later layers supply `v_first` and the complete group `x_v`, `v0`, `v1`, `v2`. `x_v` is the shifted input to the value-control projection and has the same shape as `value`. For the first layer omit all five arguments.
@@ -838,10 +838,10 @@ Produces the mixed input to routed and shared experts. The shift computes `bf16(
 
 ---
 
-### `pretrain_cmix_deepembed_rosa_epilogue_bf16`
+### `pretrain_cmix_deepembed_rosa_bf16`
 
 ```python
-pretrain_cmix_deepembed_rosa_epilogue_bf16(
+pretrain_cmix_deepembed_rosa_bf16(
     routed_out, shared_out=None, *, normed=None, input_ids=None,
     s_emb=None, s1=None, s2=None, s0=None,
     rosa_tokens=None, rosa_emb=None, rosa_proj=None, residual=None,

@@ -8,7 +8,7 @@ import torch
 from flashrwkv2.tmix.wkv_prepare import (
     infer_tmix_wkv_prepare_forward_varlen,
     pretrain_tmix_wkv_prepare_bf16,
-    pretrain_tmix_wkv_prepare_controls_bf16,
+    pretrain_tmix_wkv_prepare_from_kv_bf16,
 )
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -505,7 +505,7 @@ def test_grouped_vjp_eligibility_preserves_partial_gradients(monkeypatch, mode):
         ((6, 256), 256, True, True),
     ),
 )
-def test_pretrain_wkv_prepare_controls_matches_fused_projection(shape, head_size, later_layer, partial):
+def test_pretrain_wkv_prepare_from_kv_matches_fused_projection(shape, head_size, later_layer, partial):
     from flashrwkv2._internal.linear import linear
 
     torch.manual_seed(182 + head_size)
@@ -546,7 +546,7 @@ def test_pretrain_wkv_prepare_controls_matches_fused_projection(shape, head_size
     expected_grad = torch.autograd.grad(expected, leaves, upstream)
 
     operands, kwargs = decoupled_operands()
-    actual = pretrain_tmix_wkv_prepare_controls_bf16(*operands, **kwargs)
+    actual = pretrain_tmix_wkv_prepare_from_kv_bf16(*operands, **kwargs)
     if not later_layer:
         assert actual[-1] is operands[1]
     for got, want in zip(actual, expected, strict=True):
@@ -555,7 +555,7 @@ def test_pretrain_wkv_prepare_controls_matches_fused_projection(shape, head_size
         torch.testing.assert_close(got, want, atol=2e-5, rtol=0.008)
 
     if partial or (len(shape) == 3 and not later_layer):
-        compiled = torch.compile(pretrain_tmix_wkv_prepare_controls_bf16, fullgraph=True)
+        compiled = torch.compile(pretrain_tmix_wkv_prepare_from_kv_bf16, fullgraph=True)
         operands, kwargs = decoupled_operands()
         output = compiled(*operands, **kwargs)
         for got, want in zip(output, expected, strict=True):
@@ -566,17 +566,17 @@ def test_pretrain_wkv_prepare_controls_matches_fused_projection(shape, head_size
 
 @cuda
 @pytest.mark.cuda
-def test_pretrain_wkv_prepare_controls_rejects_incomplete_or_mismatched_vres():
+def test_pretrain_wkv_prepare_from_kv_rejects_incomplete_or_mismatched_vres():
     rows = torch.zeros((2, 64), device="cuda", dtype=torch.bfloat16)
     bias, down, up = rows[0], rows.new_zeros((64, 16)), rows.new_zeros((16, 64))
     args = (rows, rows, rows, rows, rows, bias, down, up, bias, down, up, down, up, bias, bias)
     options = {"v_first": rows, "x_v": rows, "v0": bias, "v1": down, "v2": up}
     for name in ("x_v", "v0", "v1", "v2"):
         with pytest.raises(ValueError, match=name):
-            pretrain_tmix_wkv_prepare_controls_bf16(*args, **{**options, name: None})
+            pretrain_tmix_wkv_prepare_from_kv_bf16(*args, **{**options, name: None})
     for name in options:
         with pytest.raises(ValueError):
-            pretrain_tmix_wkv_prepare_controls_bf16(*args, **{**options, name: options[name][:-1]})
+            pretrain_tmix_wkv_prepare_from_kv_bf16(*args, **{**options, name: options[name][:-1]})
     for name in ("x_v", "v0", "v1", "v2"):
         with pytest.raises(ValueError, match="^x_v, v0, v1, and v2 require v_first$"):
-            pretrain_tmix_wkv_prepare_controls_bf16(*args, **{name: options[name]})
+            pretrain_tmix_wkv_prepare_from_kv_bf16(*args, **{name: options[name]})

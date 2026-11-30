@@ -94,14 +94,14 @@ def prepare(
             dense_inputs, dense_weights, adapters, projected, strict=True
         )
     )
-    return r, *prepare_controls(
+    return r, *prepare_from_kv(
         key, value, x_w, x_a, x_g, w1, w2, a1, a2, g1, g2,
         w0=w0, a0=a0, k_k=k_k, k_a=k_a, x_v=x_v, v_first=v_first, v0=v0, v1=v1, v2=v2,
         head_size=head_size,
     )
 
 
-def prepare_controls(
+def prepare_from_kv(
     key, value, x_w, x_a, x_g, w1, w2, a1, a2, g1, g2,
     *, w0, a0, k_k, k_a, x_v, v_first, v0, v1, v2, head_size,
 ):

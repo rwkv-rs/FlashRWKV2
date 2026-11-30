@@ -11,7 +11,7 @@ from utils import TorchOperationRecorder, assert_relative_rmse
 from flashrwkv2.cmix import (
     infer_cmix_forward_varlen,
     pretrain_cmix_bf16,
-    pretrain_cmix_deepembed_rosa_epilogue_bf16,
+    pretrain_cmix_deepembed_rosa_bf16,
     pretrain_cmix_tokenshift_bf16,
 )
 from flashrwkv2.tmix.wkv7 import prepare_tmix_wkv7_recurrent_metadata
@@ -605,7 +605,7 @@ def _epilogue_inputs(shape, mode, dtype, matrix):
         ((2, 3, 64), "identity", torch.int64, False, False),
     ),
 )
-def test_pretrain_cmix_deepembed_rosa_epilogue_matches_reference(shape, mode, dtype, matrix, partial):
+def test_pretrain_cmix_deepembed_rosa_matches_reference(shape, mode, dtype, matrix, partial):
     torch.manual_seed(707)
     routed = _binary_grid(shape, grad=True)
     inputs = _epilogue_inputs(shape, mode, dtype, matrix)
@@ -623,9 +623,9 @@ def test_pretrain_cmix_deepembed_rosa_epilogue_matches_reference(shape, mode, dt
     expected = _epilogue_reference(routed, **inputs)
     dy = _binary_grid(shape, step=1 / 4)
     expected_grads = torch.autograd.grad(expected, leaves, dy)
-    calls = (pretrain_cmix_deepembed_rosa_epilogue_bf16,)
+    calls = (pretrain_cmix_deepembed_rosa_bf16,)
     if partial or mode == "rosa":
-        calls += (torch.compile(pretrain_cmix_deepembed_rosa_epilogue_bf16, fullgraph=True),)
+        calls += (torch.compile(pretrain_cmix_deepembed_rosa_bf16, fullgraph=True),)
     for call in calls:
         actual = call(routed, **inputs)
         if mode == "identity":
@@ -635,21 +635,21 @@ def test_pretrain_cmix_deepembed_rosa_epilogue_matches_reference(shape, mode, dt
             assert torch.equal(got, want)
 
 
-def test_pretrain_cmix_deepembed_rosa_epilogue_checks_optional_groups_and_shapes():
+def test_pretrain_cmix_deepembed_rosa_checks_optional_groups_and_shapes():
     shape = (2, 3, 64)
     routed = _binary_grid(shape)
     inputs = _epilogue_inputs(shape, "all", torch.int32, False)
     for missing in ("input_ids", "s2", "rosa_proj"):
         with pytest.raises(ValueError):
-            pretrain_cmix_deepembed_rosa_epilogue_bf16(
+            pretrain_cmix_deepembed_rosa_bf16(
                 routed, **{name: value for name, value in inputs.items() if name != missing},
             )
     for name in ("input_ids", "rosa_tokens"):
         with pytest.raises(ValueError):
-            pretrain_cmix_deepembed_rosa_epilogue_bf16(routed, **{**inputs, name: inputs[name].flatten()})
+            pretrain_cmix_deepembed_rosa_bf16(routed, **{**inputs, name: inputs[name].flatten()})
 
 
-def test_pretrain_cmix_rosa_epilogue_does_not_save_moe_outputs():
+def test_pretrain_cmix_rosa_does_not_save_moe_outputs():
     torch.manual_seed(708)
     shape = (6, 64)
     routed, shared = (_binary_grid(shape, grad=True) for _ in range(2))
@@ -660,7 +660,7 @@ def test_pretrain_cmix_rosa_epilogue_does_not_save_moe_outputs():
     expected = _epilogue_reference(routed, **inputs)
     expected_grads = torch.autograd.grad(expected, leaves, dy)
     moe_storages = {t.untyped_storage().data_ptr() for t in (routed, shared)}
-    eager = pretrain_cmix_deepembed_rosa_epilogue_bf16
+    eager = pretrain_cmix_deepembed_rosa_bf16
     compiled = torch.compile(eager, fullgraph=True)
     compiled(routed, **inputs)
 
@@ -680,7 +680,7 @@ def test_pretrain_cmix_rosa_epilogue_does_not_save_moe_outputs():
             assert torch.equal(got, want)
 
 
-def test_pretrain_cmix_deepembed_rosa_epilogue_saves_only_low_rank_activations():
+def test_pretrain_cmix_deepembed_rosa_saves_only_low_rank_activations():
     n, channels, rank, rosa_dim, vocab = 1024, 4096, 16, 128, 256
     shape = (n, channels)
     routed = _leaf(shape, 0.05)
@@ -716,6 +716,6 @@ def test_pretrain_cmix_deepembed_rosa_epilogue_saves_only_low_rank_activations()
         return sum(saved.values()), torch.cuda.max_memory_allocated() - baseline
 
     eager_saved, eager_peak = measure(lambda: _epilogue_reference(routed, fp32=False, **inputs))
-    fused_saved, fused_peak = measure(lambda: pretrain_cmix_deepembed_rosa_epilogue_bf16(routed, **inputs))
+    fused_saved, fused_peak = measure(lambda: pretrain_cmix_deepembed_rosa_bf16(routed, **inputs))
     assert fused_saved <= 2 * n * rank * routed.element_size() < eager_saved
     assert fused_peak < eager_peak

@@ -25,7 +25,7 @@ def _extension():
 from .cmix import (
     infer_cmix_forward_varlen,
     pretrain_cmix_bf16,
-    pretrain_cmix_deepembed_rosa_epilogue_bf16,
+    pretrain_cmix_deepembed_rosa_bf16,
     pretrain_cmix_tokenshift_bf16,
 )
 from .embedding import infer_embedding_ln0_forward_varlen
@@ -61,7 +61,7 @@ from .tmix.wkv7 import (
 from .tmix.wkv_prepare import (
     infer_tmix_wkv_prepare_forward_varlen,
     pretrain_tmix_wkv_prepare_bf16,
-    pretrain_tmix_wkv_prepare_controls_bf16,
+    pretrain_tmix_wkv_prepare_from_kv_bf16,
 )
 
 __all__ = [
@@ -79,7 +79,7 @@ __all__ = [
     "prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor",
     "prepare_tmix_wkv7_recurrent_metadata",
     "pretrain_cmix_bf16",
-    "pretrain_cmix_deepembed_rosa_epilogue_bf16",
+    "pretrain_cmix_deepembed_rosa_bf16",
     "pretrain_cmix_tokenshift_bf16",
     "pretrain_head_ce_bf16",
     "pretrain_head_l2wrap_ce_bf16",
@@ -89,7 +89,7 @@ __all__ = [
     "pretrain_tmix_tokenshift_bf16",
     "pretrain_tmix_wkv7_recurrent_bf16",
     "pretrain_tmix_wkv_prepare_bf16",
-    "pretrain_tmix_wkv_prepare_controls_bf16",
+    "pretrain_tmix_wkv_prepare_from_kv_bf16",
     "rl_infctx_tmix_wkv7_recurrent_bf16",
     "setup_sampling_states",
 ]

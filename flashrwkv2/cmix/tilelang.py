@@ -580,7 +580,7 @@ class _Epilogue(torch.autograd.Function):
         return _backward(ctx, dy, _vjp)
 
 
-@torch.library.custom_op("flashrwkv2::cmix_deepembed_rosa_epilogue_forward", mutates_args=())
+@torch.library.custom_op("flashrwkv2::cmix_deepembed_rosa_forward", mutates_args=())
 def _compiled_epilogue(
     routed: torch.Tensor, shared: torch.Tensor | None, normed: torch.Tensor | None, ids: torch.Tensor | None,
     s_emb: torch.Tensor | None, s1: torch.Tensor | None, s2: torch.Tensor | None, s0: torch.Tensor | None,
@@ -603,7 +603,7 @@ def _compiled_epilogue_context(ctx, inputs, output):
 
 
 @torch.library.custom_op(
-    "flashrwkv2::cmix_deepembed_rosa_epilogue_backward", mutates_args=(),
+    "flashrwkv2::cmix_deepembed_rosa_backward", mutates_args=(),
     schema="(Tensor dy, Tensor?[] saved, bool[] needed) -> (Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?)",
 )
 def _compiled_epilogue_vjp(dy, saved, needed):
@@ -622,7 +622,7 @@ def _compiled_epilogue_backward(ctx, dy, unused_p, unused_ss):
 _compiled_epilogue.register_autograd(_compiled_epilogue_backward, setup_context=_compiled_epilogue_context)
 
 
-def deepembed_rosa_epilogue(*inputs):
+def deepembed_rosa(*inputs):
     if torch.compiler.is_compiling():
         return _compiled_epilogue(*inputs)[0]
     return _Epilogue.apply(*inputs)
