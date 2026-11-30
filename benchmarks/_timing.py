@@ -91,3 +91,41 @@ def measure_cuda(
             else "CUDA event time for one graph replay containing a full launch batch"
         ),
     }
+
+
+def measure_training_cuda(forward, inputs, upstream, *, timing_mode, metadata=()):
+    """Measure forward and backward, and count extra forward-saved CUDA storage."""
+    input_storage = {tensor.untyped_storage().data_ptr() for tensor in (*inputs, *metadata)}
+    saved_storage = {}
+
+    def save(tensor):
+        storage = tensor.untyped_storage()
+        address = storage.data_ptr()
+        if tensor.is_cuda and address not in input_storage:
+            saved_storage[address] = storage.nbytes()
+        return tensor.detach()
+
+    def run():
+        return torch.autograd.grad(forward(), inputs, upstream)
+
+    run()
+    torch.cuda.synchronize()
+    baseline = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    with torch.autograd.graph.saved_tensors_hooks(save, lambda tensor: tensor):
+        outputs = forward()
+    torch.cuda.synchronize()
+    forward_peak = torch.cuda.max_memory_allocated() - baseline
+    torch.autograd.grad(outputs, inputs, upstream)
+    torch.cuda.synchronize()
+    training_peak = torch.cuda.max_memory_allocated() - baseline
+    del outputs
+
+    return {
+        "forward_peak_bytes": forward_peak,
+        "forward_backward_peak_bytes": training_peak,
+        "saved_activation_bytes": sum(saved_storage.values()),
+        **measure_cuda(
+            run, warmup=10, batches=5, launches_per_batch=10, timing_mode=timing_mode
+        ),
+    }

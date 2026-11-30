@@ -99,9 +99,10 @@ def prepare(
             dense_inputs, dense_weights, adapters, projected, strict=True
         )
     )
-    return _finish_prepare(
-        r, key, value, x_w, x_a, x_g, x_v, w1, w2, a1, a2, g1, g2,
-        k_k, a0, k_a, w0, v_first, v0, v1, v2, head_size,
+    return r, *prepare_from_kv(
+        key, value, x_w, x_a, x_g, w1, w2, a1, a2, g1, g2,
+        w0=w0, a0=a0, k_k=k_k, k_a=k_a, x_v=x_v, v_first=v_first, v0=v0, v1=v1, v2=v2,
+        head_size=head_size,
     )
 
 
@@ -148,15 +149,16 @@ def prepare_fp8(
         adapter_linear(x, weight, a, b, scale, nora, base_result=base, _validated=True)
         for x, weight, (a, b, scale, nora), base in zip(dense_inputs, weights, adapters, projected, strict=True)
     )
-    return _finish_prepare(
-        r, key, value, x_w, x_a, x_g, x_v, w1, w2, a1, a2, g1, g2,
-        k_k, a0, k_a, None, v_first, v0, v1, v2, head_size,
+    return r, *prepare_from_kv(
+        key, value, x_w, x_a, x_g, w1, w2, a1, a2, g1, g2,
+        w0=None, a0=a0, k_k=k_k, k_a=k_a, x_v=x_v, v_first=v_first, v0=v0, v1=v1, v2=v2,
+        head_size=head_size,
     )
 
 
-def _finish_prepare(
-    r, key, value, x_w, x_a, x_g, x_v, w1, w2, a1, a2, g1, g2,
-    k_k, a0, k_a, w0, v_first, v0, v1, v2, head_size,
+def prepare_from_kv(
+    key, value, x_w, x_a, x_g, w1, w2, a1, a2, g1, g2,
+    *, w0, a0, k_k, k_a, x_v, v_first, v0, v1, v2, head_size,
 ):
     inputs, first_weights = (x_w, x_a, x_g), (w1, a1, g1)
     second_weights = (w2, a2, g2)
@@ -180,7 +182,7 @@ def _finish_prepare(
     else:
         value = vres(value, v_first, v0, values[3])
     key, recurrent_a, recurrent_b = prepare_key(key, k_k, rate, k_a, head_size)
-    return r, decay, key, value, recurrent_a, recurrent_b, gate, v_first
+    return decay, key, value, recurrent_a, recurrent_b, gate, v_first
 
 
 @T.macro
@@ -549,34 +551,26 @@ def _compiled_group(*key):
 
 def _group_call(xs, weights, kinds, biases, raw_mode, config, dynamic_k=False):
     count = len(xs)
-    automatic = config is None
-    aligned_k = xs[0].shape[1] % 32 == 0
-    fixed = None
-    if automatic:
+    channels = tuple(x.shape[1] for x in xs)
+    outputs = tuple(w.shape[0] for w in weights)
+    aligned_k = channels[0] % 32 == 0
+    if config is None:
         fixed = (
             _projection_config(
                 xs[0].shape[0],
                 None,
-                tuple(w.shape[0] for w in weights),
+                outputs,
                 xs[0].device,
                 aligned_k=aligned_k,
             )
             if dynamic_k
             else _fixed_projection_config(xs, weights)
         )
-
         config = _GROUP_CONFIGS.get(_group_key(xs, weights, kinds, biases), fixed)
         if config is None:
-            config = _projection_config(
-                xs[0].shape[0],
-                tuple(x.shape[1] for x in xs),
-                tuple(w.shape[0] for w in weights),
-                xs[0].device,
-            )
+            config = _projection_config(xs[0].shape[0], channels, outputs, xs[0].device)
     input_major = all(w.stride(0) == 1 for w in weights)
     physical = tuple(w.t() if input_major else w for w in weights)
-    channels = tuple(x.shape[1] for x in xs)
-    outputs = tuple(w.shape[0] for w in weights)
     strides = tuple(w.stride() for w in physical)
     flags = tuple(bias is not None for bias in biases)
     pad = 4 - count
@@ -690,7 +684,7 @@ class _GroupedLinear(torch.autograd.Function):
                     need_bias,
                 )(
                     activation_input,
-                    x.new_empty(0) if bias is None else bias,
+                    x.new_empty(0) if bias is None else _aligned(bias),
                     dy,
                     dlinear,
                     partial,
@@ -705,10 +699,13 @@ class _GroupedLinear(torch.autograd.Function):
             if not grouped_weight_vjp and need_weight:
                 dws[i] = _forward(dy.t().contiguous(), x.t(), None, weight.dtype, dynamic_k=True)
         if grouped_input_vjp:
-            dxs = _run_groups(tuple(dys), grouped_weights, identity_kinds, no_bias)[0]
+            dxs = _run_groups(
+                tuple(dys), tuple(_aligned(weight) for weight in grouped_weights),
+                identity_kinds, no_bias,
+            )[0]
         if grouped_weight_vjp:
             dws = _run_groups(
-                tuple(dy.t().contiguous() for dy in dys), tuple(x.t() for x in xs),
+                tuple(dy.t().contiguous() for dy in dys), tuple(_aligned(x.t()) for x in xs),
                 identity_kinds, no_bias, dynamic_k=True,
             )[0]
         return None, *dxs, *dws, *dbs

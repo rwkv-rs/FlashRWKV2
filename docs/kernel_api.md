@@ -29,10 +29,13 @@ All root-exported operators can be imported directly from `flashrwkv2` (e.g., `f
 - [Training Operators](#training)
   - [TMix TokenShift](#pretrain_tmix_tokenshift_bf16)
   - [TMix WKV Prepare](#pretrain_tmix_wkv_prepare_bf16)
+  - [TMix WKV Prepare from K/V](#pretrain_tmix_wkv_prepare_from_kv_bf16)
   - [TMix WKV7 Recurrence](#pretrain_tmix_wkv7_recurrent_bf16)
   - [RL / Infinite-Context WKV7 Recurrence](#rl_infctx_tmix_wkv7_recurrent_bf16)
   - [TMix Readout](#pretrain_tmix_readout_bf16)
   - [CMix (ChannelMix)](#pretrain_cmix_bf16)
+  - [CMix TokenShift](#pretrain_cmix_tokenshift_bf16)
+  - [CMix DeepEmbed and ROSA](#pretrain_cmix_deepembed_rosa_bf16)
   - [LM Head Linear](#pretrain_head_linear_bf16)
   - [Chunked LM Head Cross-Entropy](#pretrain_head_ce_bf16)
   - [L2Wrap Cross-Entropy](#pretrain_l2wrap_ce_bf16)
@@ -756,6 +759,23 @@ Differentiable WKV preparation matching inference bitwise at every BF16 edge.
 
 ---
 
+### `pretrain_tmix_wkv_prepare_from_kv_bf16`
+
+```python
+pretrain_tmix_wkv_prepare_from_kv_bf16(
+    key, value, x_w, x_a, x_g, w0, w1, w2, a0, a1, a2, g1, g2, k_k, k_a,
+    *, x_v=None, v_first=None, v0=None, v1=None, v2=None, head_size=64,
+) -> tuple[torch.Tensor, ...]
+```
+
+Runs WKV7 preparation (WAG/WAGV low-rank branches, VRes, and KK/A preparation) from preprojected `key` and `value`, omitting the dense R/K/V projections so callers can supply their own projections (such as TransformerEngine quantized linears) and pass receptance directly to the recurrence.
+
+- `key`, `value`, `x_w`, `x_a`, and `x_g` are contiguous CUDA BF16 tensors of the same shape `[B, T, C]` or `[N, C]`. The low-rank matrices use training layout `[C, R]` and `[R, C]`, with independent ranks for each control. Bias and key-control vectors have shape `[C]`. `head_size` is `64`, `128`, or `256` and must divide `C`.
+- For later layers supply `v_first` and the complete group `x_v`, `v0`, `v1`, `v2`. `x_v` is the shifted input to the value-control projection and has the same shape as `value`. For the first layer omit all five arguments.
+- Returns `(decay_logits, key, value, recurrent_a, recurrent_b, gate, v_first)`, corresponding to outputs `[1:]` of `pretrain_tmix_wkv_prepare_bf16`. On the first layer the last output is the input `value`. Decay logits already include `w0`.
+
+---
+
 ### `pretrain_tmix_wkv7_recurrent_bf16`
 
 ```python
@@ -872,6 +892,44 @@ Differentiable ChannelMix on dense (`[B, T, C]`) or packed (`[N, C]` with `cu_se
 
 ---
 
+### `pretrain_cmix_tokenshift_bf16`
+
+```python
+pretrain_cmix_tokenshift_bf16(
+    x, x_k, *, initial_shift=None, cu_seqlens=None, return_final_state=False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+```
+
+Produces the mixed input to routed and shared experts. The shift computes `bf16(x + (previous - x) * x_k)` with FP32 arithmetic. `x` is contiguous CUDA BF16 and `x_k` has `C` BF16 elements on the same device.
+
+- Dense `x` of shape `[B, T, C]` uses implicit sequence boundaries. Packed `x` of shape `[N, C]` requires contiguous CUDA `int32` or `int64` `cu_seqlens` of shape `[B + 1]`. The operator checks boundaries on the device. Repeated offsets represent empty sequences.
+- `initial_shift` is optional contiguous CUDA BF16 `[B, C]` and defaults to zero. The result has the shape of `x`. With `return_final_state=True` the operator returns `(mixed, final_shift)`, where `final_shift` contains the last input of each sequence and carries the initial state through empty sequences.
+
+---
+
+### `pretrain_cmix_deepembed_rosa_bf16`
+
+```python
+pretrain_cmix_deepembed_rosa_bf16(
+    routed_out, shared_out=None, *, normed=None, input_ids=None,
+    s_emb=None, s1=None, s2=None, s0=None,
+    rosa_tokens=None, rosa_emb=None, rosa_proj=None, residual=None,
+) -> torch.Tensor
+```
+
+Applies the RWKV-7S ChannelMix epilogue to routed expert output and optionally shared expert output. Activations and weights are CUDA BF16 on the same device. `routed_out`, `shared_out`, `normed`, and `residual` are contiguous and use the same `[B, T, C]` or `[N, C]` shape. Supply each optional group in full.
+
+| Group | Inputs |
+| --- | --- |
+| DeepEmbed | `normed`, `input_ids`, `s_emb` of shape `[V, R*R]` or `[V, R, R]`, `s1: [C, R]`, `s2: [R, C]`, `s0: [C]` |
+| ROSA | `rosa_tokens`, `rosa_emb: [V_rosa, D_rosa]`, `rosa_proj: [C, D_rosa]` |
+
+Both ID tensors are CUDA `int32` or `int64` with shape `[B, T]` or `[N]`. DeepEmbed requires IDs in `[0, V)`. Negative ROSA IDs contribute zero and nonnegative IDs must be less than `V_rosa`. Backward accumulates contributions from repeated IDs into the same embedding row.
+
+The epilogue adds shared output, multiplies by the DeepEmbed scale, adds ROSA, then adds the residual. Each projection and each of those arithmetic steps rounds to BF16. DeepEmbed separately rounds the `ss @ s2` projection and the subsequent addition of `s0`. The output is contiguous BF16 matching `routed_out.shape`. With every optional input omitted it returns a differentiable copy. Backward recomputes the base and scale from caller inputs, retaining only the two `[N, R]` DeepEmbed intermediates as extra saved activations.
+
+---
+
 ### `pretrain_head_linear_bf16`
 
 ```python
@@ -962,7 +1020,7 @@ Memory-bounded chunked LM head projection + `train_temp` L2Wrap cross-entropy fo
 
 ### `torch.compile(fullgraph=True)` & Packed `cu_seqlens`
 
-- All training operators register custom ops (`torch.library.custom_op`) invoking the identical TileLang forward/VJP kernels. To preserve BF16 intermediate rounding bitwise under Inductor:
+- Training operators use `torch.library.custom_op` to call the same TileLang forward and backward kernels in compiled graphs. Use `emulate_precision_casts` to preserve BF16 rounding in surrounding Inductor operations.
 
   ```python
   compiled_model = torch.compile(
@@ -970,7 +1028,7 @@ Memory-bounded chunked LM head projection + `train_temp` L2Wrap cross-entropy fo
   )
   ```
 
-- Packed `cu_seqlens` in training must be contiguous CUDA `int32 [B + 1]`, starting at `0`, non-decreasing, and ending at total tokens `N`. Violations fail via asynchronous device assertion (`torch._assert_async`), which invalidates the CUDA context and requires restarting the process.
+- Packed `cu_seqlens` in training must be contiguous CUDA `int32 [B + 1]`, starting at `0`, non-decreasing, and ending at total tokens `N`. CMix TokenShift also accepts `int64 [B + 1]`. Violations fail via asynchronous device assertion (`torch._assert_async`), which invalidates the CUDA context and requires restarting the process.
 
 ---
 

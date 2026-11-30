@@ -7,11 +7,12 @@ import torch
 
 from ..._internal.elementwise import sum_partials
 from ..._internal.execution import _AutogradContext
+from ..._internal.linear import _aligned
 
 
 @tilelang.jit(pass_configs={"tl.enable_fast_math": False})
 def _forward_kernel(channels: int):
-    rows = T.symbolic("rows")
+    rows = T.dynamic("rows")
 
     @T.prim_func
     def kernel(
@@ -39,7 +40,7 @@ def _forward_kernel(channels: int):
 
 @tilelang.jit(pass_configs={"tl.enable_fast_math": False})
 def _backward_kernel(channels: int, need_bias: bool):
-    rows = T.symbolic("rows")
+    rows = T.dynamic("rows")
     block_r, block_c = 32, min(128, 1 << (channels - 1).bit_length())
     partial_shape = (T.ceildiv(rows, block_r), channels) if need_bias else (0,)
 
@@ -93,7 +94,11 @@ class _VRes(torch.autograd.Function):
         rows = value.reshape(-1, value.shape[-1])
         output = torch.empty_like(rows)
         _forward_kernel(rows.shape[1])(
-            rows, first.view_as(rows), bias, logits.view_as(rows), output
+            _aligned(rows),
+            _aligned(first.view_as(rows)),
+            _aligned(bias),
+            _aligned(logits.view_as(rows)),
+            output,
         )
         ctx.save_for_backward(value, first, bias, logits)
         return output.view_as(value)
@@ -110,11 +115,11 @@ class _VRes(torch.autograd.Function):
             dtype=torch.float32,
         )
         _backward_kernel(rows.shape[1], need_bias)(
-            rows,
-            first.view_as(rows),
-            bias,
-            logits.view_as(rows),
-            grad.contiguous().view_as(rows),
+            _aligned(rows),
+            _aligned(first.view_as(rows)),
+            _aligned(bias),
+            _aligned(logits.view_as(rows)),
+            _aligned(grad.contiguous().view_as(rows)),
             *outputs,
             partial,
         )

@@ -7,13 +7,66 @@ import json
 from pathlib import Path
 
 import torch
-from _timing import measure_cuda
+from _timing import measure_cuda, measure_training_cuda
 
 import flashrwkv2
 from flashrwkv2.tmix.wkv_prepare import (
     infer_tmix_wkv_prepare_forward_varlen,
     pretrain_tmix_wkv_prepare_bf16,
 )
+
+
+def benchmark_from_kv(args):
+    from flashrwkv2.tmix.wkv_prepare import pretrain_tmix_wkv_prepare_from_kv_bf16
+
+    torch.manual_seed(args.seed)
+    channels = args.channels
+    shape = (args.tokens, channels)
+    ranks = args.ranks or (160, 160, 320, 96)
+
+    def random(*dims):
+        return (torch.randn(dims, device="cuda") * 0.03).bfloat16().requires_grad_()
+
+    key, value, x_w, x_a, x_g, x_v, v_first = [random(*shape) for _ in range(7)]
+    w0, a0, v0, kk, ka = [random(channels) for _ in range(5)]
+    w1, a1, g1, v1 = [random(channels, rank) for rank in ranks]
+    w2, a2, g2, v2 = [random(rank, channels) for rank in ranks]
+    required = (key, value, x_w, x_a, x_g, w0, w1, w2, a0, a1, a2, g1, g2, kk, ka)
+    later_layer = dict(x_v=x_v, v_first=v_first, v0=v0, v1=v1, v2=v2)
+    inputs = (*required, *later_layer.values())
+    upstream = tuple(torch.randn_like(key) for _ in range(7))
+
+    def from_kv():
+        return pretrain_tmix_wkv_prepare_from_kv_bf16(
+            *required, **later_layer, head_size=args.head_size,
+        )
+
+    def eager():
+        decay = (((x_w @ w1).tanh() @ w2).float() + w0.float()).bfloat16()
+        rate = ((x_a @ a1 @ a2).float() + a0.float()).sigmoid().bfloat16()
+        gate = (x_g @ g1).sigmoid() @ g2
+        value_gate = ((x_v @ v1 @ v2).float() + v0.float()).sigmoid()
+        blended = (value.float() + (v_first.float() - value.float()) * value_gate).bfloat16()
+        direction = torch.nn.functional.normalize(
+            (key.float() * kk.float()).unflatten(-1, (-1, args.head_size)), dim=-1
+        ).flatten(-2)
+        negative_direction = (-direction).bfloat16()
+        scaled_direction = (direction * rate.float()).bfloat16()
+        modulated_key = (key.float() * (1 + (rate.float() - 1) * ka.float())).bfloat16()
+        return decay, modulated_key, blended, negative_direction, scaled_direction, gate, v_first
+
+    return {
+        "operator": "pretrain_tmix_wkv_prepare_from_kv_bf16",
+        "gpu": torch.cuda.get_device_name(),
+        "tokens": args.tokens,
+        "channels": channels,
+        "ranks": ranks,
+        "head_size": args.head_size,
+        "later_layer": True,
+        "seed": args.seed,
+        "tilelang": measure_training_cuda(from_kv, inputs, upstream, timing_mode=args.timing_mode),
+        "torch": measure_training_cuda(eager, inputs, upstream, timing_mode=args.timing_mode),
+    }
 
 
 def benchmark(args):
@@ -94,14 +147,12 @@ def benchmark(args):
             adapter_options[f"{name}_use_nora"] = True
     tuning = {}
     if args.tune:
-        from _tuning import tune_linear
+        from _tuning import _tune_grouped_linear, tune_linear
 
         from flashrwkv2._internal.linear import _NoRA, linear
+        from flashrwkv2.tmix.wkv_prepare.tilelang import _grouped_linear
 
         source = shifted[0].detach().reshape(args.tokens, channels)
-        from _tuning import _tune_grouped_linear
-
-        from flashrwkv2.tmix.wkv_prepare.tilelang import _grouped_linear
 
         dense_inputs = tuple(shifted[i].detach() for i in (0, 2, 3))
         dense_weights = tuple(weight.detach() for weight in dense)
@@ -260,7 +311,7 @@ def main():
     parser.add_argument("--adapter-rank", type=int, default=0)
     parser.add_argument(
         "--operator",
-        choices=("infer", "infer-wfp8e4m3-abf16", "infer-wfp8e4m3-afp8e4m3", "pretrain"),
+        choices=("infer", "infer-wfp8e4m3-abf16", "infer-wfp8e4m3-afp8e4m3", "pretrain", "from-kv"),
     )
     parser.add_argument("--backward", action="store_true")
     parser.add_argument("--later-layer", action="store_true")
@@ -278,8 +329,15 @@ def main():
     args = parser.parse_args()
     if args.ranks is not None and (len(args.ranks) != 4 or any(size <= 0 for size in args.ranks)):
         parser.error("--ranks requires four positive integers: w,a,g,v")
+    if args.operator == "from-kv" and (
+        args.implementation != "tilelang" or args.tune or args.adapter_rank or args.sweep
+    ):
+        parser.error("--operator from-kv benchmarks preprojected, later-layer training")
     if args.timing_mode == "graph":
         torch.cuda.set_stream(torch.cuda.Stream())
+    if args.operator == "from-kv":
+        print(json.dumps(benchmark_from_kv(args)))
+        return
     cases = [(args.tokens, args.channels, args.rank)]
     if args.sweep:
         cases = [
