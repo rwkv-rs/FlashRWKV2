@@ -20,7 +20,11 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--tokens", type=int, default=1)
     parser.add_argument("--channels", type=int, default=4096)
-    parser.add_argument("--operator", choices=("infer", "pretrain"), default="infer")
+    parser.add_argument(
+        "--operator",
+        choices=("infer", "infer-wfp8e4m3-abf16", "infer-wfp8e4m3-afp8e4m3", "pretrain"),
+        default="infer",
+    )
     parser.add_argument("--backward", action="store_true")
     parser.add_argument("--adapter-rank", type=int, default=0)
     parser.add_argument("--tune", action="store_true")
@@ -41,10 +45,12 @@ def main() -> None:
     torch.manual_seed(args.seed)
     if args.adapter_rank and args.operator != "pretrain":
         raise ValueError("adapter-rank requires the pretrain operator")
-    if args.operator == "infer" and args.backward:
+    if args.operator != "pretrain" and args.backward:
         raise ValueError("the inference readout does not support backward")
+    if args.operator in ("infer-wfp8e4m3-abf16", "infer-wfp8e4m3-afp8e4m3") and (not tilelang or args.tune):
+        raise ValueError(f"{args.operator} requires TileLang and uses fixed kernel configurations")
 
-    if args.operator == "infer":
+    if args.operator != "pretrain":
         dtype = torch.bfloat16 if tilelang else torch.float16
 
         def values(*shape, scale=1.0):
@@ -60,21 +66,27 @@ def main() -> None:
         tune_inputs = (*packed[:4], *affine, packed[4])
         projection = {"output_weight": output_weight}
 
-        def run() -> torch.Tensor:
-            return infer_tmix_readout_forward_varlen(
-                packed[0],
-                packed[1],
-                packed[2],
-                packed[3],
-                affine[0],
-                affine[1],
-                affine[2],
-                packed[4],
-                output_weight,
-                head_size=64,
-                batch_size=1,
-                max_seqlen=args.tokens,
+        if args.operator in ("infer-wfp8e4m3-abf16", "infer-wfp8e4m3-afp8e4m3"):
+            from flashrwkv2.tmix.readout import (
+                infer_tmix_readout_wfp8e4m3_abf16_forward_varlen,
+                infer_tmix_readout_wfp8e4m3_afp8e4m3_forward_varlen,
             )
+
+            fp8_operator = (
+                infer_tmix_readout_wfp8e4m3_abf16_forward_varlen
+                if args.operator == "infer-wfp8e4m3-abf16"
+                else infer_tmix_readout_wfp8e4m3_afp8e4m3_forward_varlen
+            )
+            output_scale = output_weight.float().abs().amax(dim=1).clamp_min(1e-12) / 448.0
+            fp8_weight = (output_weight.float() / output_scale[:, None]).clamp(-448, 448).to(torch.float8_e4m3fn)
+
+            def run() -> torch.Tensor:
+                return fp8_operator(*tune_inputs, fp8_weight, output_scale)
+        else:
+            def run() -> torch.Tensor:
+                return infer_tmix_readout_forward_varlen(
+                    *tune_inputs, output_weight, head_size=64, batch_size=1, max_seqlen=args.tokens,
+                )
 
     else:
         shape = (1, args.tokens, args.channels)

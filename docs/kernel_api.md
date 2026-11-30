@@ -15,9 +15,13 @@ All root-exported operators can be imported directly from `flashrwkv2` (e.g., `f
   - [Embedding LN0](#infer_embedding_ln0_forward_varlen)
   - [TMix PostNorm + TokenShift](#infer_tmix_postnorm_tokenshift_forward_varlen)
   - [TMix WKV Prepare](#infer_tmix_wkv_prepare_forward_varlen)
+  - [FP8 E4M3 TMix WKV Prepare](#infer_tmix_wkv_prepare_wfp8e4m3_abf16_forward_varlen--infer_tmix_wkv_prepare_wfp8e4m3_afp8e4m3_forward_varlen)
   - [TMix WKV7 Recurrence (FP16 & FP32)](#infer_tmix_wkv7_recurrent_fp16_forward_varlen--fp32io16)
   - [TMix Readout](#infer_tmix_readout_forward_varlen)
+  - [FP8 E4M3 TMix Readout](#infer_tmix_readout_wfp8e4m3_abf16_forward_varlen--infer_tmix_readout_wfp8e4m3_afp8e4m3_forward_varlen)
   - [CMix (ChannelMix)](#infer_cmix_forward_varlen)
+  - [CMix PostNorm + TokenShift + Router](#infer_cmix_postnorm_tokenshift_forward_varlen)
+  - [CMix DeepEmbed and ROSA](#infer_cmix_deepembed_rosa_forward_varlen)
   - [Final PostNorm](#infer_post_norm_output_forward_varlen)
   - [LM Head Linear](#infer_head_linear_all_forward_varlen)
   - [Six-Parameter Sampling](#setup_sampling_states--infer_sampling_six_parameter_forward_varlen)
@@ -78,6 +82,7 @@ Several projection operators accept optional LoRA/NoRA keyword arguments prefixe
 ## Numerical Contract
 
 - **Forward precision**: BF16 token activations and weights with FP32 accumulation and reductions across training, prefill, and decode.
+- **RWKV-7S FP8 projections** use E4M3 weights with FP32 scales. Decode widens each E4M3 weight to BF16 on chip and applies its FP32 scale to the accumulated dot product. Prefill quantizes activations per token and uses FP8 matrix multiplication. Both accumulate in FP32 and return BF16.
 - **Deterministic reductions**: Linear projections execute BF16 MMA in strictly increasing `K` order (no split-K). LayerNorm, head LayerNorm, and vocabulary reductions use fixed reduction trees.
 - **BF16 rounding boundaries**: `res + x` rounds to BF16 before LayerNorm; projection, gate, TokenShift, and WKV outputs round to BF16 at identical boundaries across training and inference.
 - **State precision**:
@@ -314,6 +319,14 @@ Computes R/K/V dense projections (with optional LoRA/NoRA), low-rank W/A/G/V bra
 
 - **Returns** (8-tuple of `bfloat16 [N, C]`): `(r, decay_logits, key, value, recurrent_a, recurrent_b, gate, v_first)`. Reshape the first 6 tensors to `[N, H, D]` before calling WKV7.
 
+### `infer_tmix_wkv_prepare_wfp8e4m3_abf16_forward_varlen` & `infer_tmix_wkv_prepare_wfp8e4m3_afp8e4m3_forward_varlen`
+
+Both operators take the same positional arguments as [BF16 WKV Prepare](#infer_tmix_wkv_prepare_forward_varlen), with packed BF16 activations `[N, C]` and `torch.float8_e4m3fn [C, C]` weights for `receptance_weight`, `key_weight`, and `value_weight`. The required keyword arguments `receptance_weight_scale`, `key_weight_scale`, and `value_weight_scale` are FP32 tensors with shape `[C]` for per-output-channel scaling or `[1]` / `()` for per-tensor scaling. In both cases the scale multiplies the stored E4M3 weight.
+
+- **`infer_tmix_wkv_prepare_wfp8e4m3_abf16_forward_varlen`**: keeps BF16 activations; a grouped kernel widens R/K/V FP8 E4M3 weight tiles to BF16 on chip, accumulates in FP32, and applies the weight scales once in FP32 before rounding to BF16. Recommended for small-batch decode.
+- **`infer_tmix_wkv_prepare_wfp8e4m3_afp8e4m3_forward_varlen`**: dynamically quantizes the three activations per token in one TileLang kernel (`scale = max(absmax(row), 1e-12) / 448`, `clamp(row / scale, -448, 448)` to FP8 E4M3), then executes FP8 E4M3 matrix multiplication with FP32 accumulation. Arbitrary packed row counts are supported. Recommended for prefill and large-batch decode.
+- The low-rank branches, runtime weight layouts, LoRA/NoRA inputs, `v_first` handling, decay-bias contract, and eight BF16 outputs follow [BF16 WKV Prepare](#infer_tmix_wkv_prepare_forward_varlen).
+
 ---
 
 ### `infer_tmix_wkv7_recurrent_fp16_forward_varlen` & `fp32io16`
@@ -428,6 +441,14 @@ Fuses per-head LayerNorm (GroupNorm), RKV residual `((r * k * r_k).sum(-1, keepd
 
 - **Returns**: `bfloat16` tensor `[N, C]`.
 
+### `infer_tmix_readout_wfp8e4m3_abf16_forward_varlen` & `infer_tmix_readout_wfp8e4m3_afp8e4m3_forward_varlen`
+
+Both operators take the same arguments as [BF16 Readout](#infer_tmix_readout_forward_varlen), with `output_weight` in `torch.float8_e4m3fn [C, C]` and an additional `output_weight_scale` argument immediately after it. The scale is FP32 and has shape `[C]`, `[1]`, or `()` under the same convention as [FP8 E4M3 WKV Prepare](#infer_tmix_wkv_prepare_wfp8e4m3_abf16_forward_varlen--infer_tmix_wkv_prepare_wfp8e4m3_afp8e4m3_forward_varlen). Both operators accept BF16 or FP32 `wkv_output` and head sizes of 64, 128, or 256.
+
+- **`infer_tmix_readout_wfp8e4m3_abf16_forward_varlen`**: computes the BF16 prelinear activation and runs the fused-dequant FP8 E4M3 weight × BF16 activation output projection with FP32 accumulation and epilogue scaling. Recommended for small-batch decode.
+- **`infer_tmix_readout_wfp8e4m3_afp8e4m3_forward_varlen`**: fuses head LN, RKV residual, gating, and per-token FP8 E4M3 quantization across all `C` channels in one TileLang kernel (saving the BF16 activation only when a LoRA/NoRA adapter is provided), then executes FP8 E4M3 matrix multiplication with FP32 accumulation. Recommended for prefill and large-batch decode.
+- **Returns** a BF16 tensor of shape `[N, C]`, including the optional adapter update.
+
 ---
 
 ### `infer_cmix_forward_varlen`
@@ -474,6 +495,54 @@ Full ChannelMix island: `res/ln` → 1-way TokenShift → key projection → ReL
 | `key_lora_*`, `value_lora_*` | — | — | See [LoRA / NoRA Contract](#shared-lora--nora-adapter-contract) (`value_lora_a: [R, F]`, `value_lora_b: [C, R]`). |
 
 - **Returns** (2-tuple of `bfloat16 [N, C]`): `(res_out, cmix_out)`.
+
+### `infer_cmix_postnorm_tokenshift_forward_varlen`
+
+```python
+infer_cmix_postnorm_tokenshift_forward_varlen(
+    x, res, weight, bias, x_k, router_weight, top_k,
+    *, shift_state_pool, cu_seqlens, state_indices,
+    e_score_correction_bias=None, routed_scaling_factor=1.0, norm_topk_prob=True,
+    max_seqlen=None, eps=1e-5, validated_metadata=None, save_normalized=None,
+    quantize_fp8=False,
+)
+```
+
+Applies `res` addition, post-attention LN, and one-way TokenShift to packed RWKV-7S tokens. Each active slot receives its sequence's final normalized BF16 row. The res sum, normalized rows, and TokenShift rows round to BF16 at the same points during single-token decode and packed prefill.
+
+| Argument | Shape and dtype | Details |
+| --- | --- | --- |
+| `x, res` | BF16 `[N, C]` | Packed hidden and residual inputs. |
+| `weight, bias, x_k` | BF16 `[C]` | LN affine parameters and TokenShift mix. |
+| `router_weight` | FP32 or BF16 `[E, C]` | Dense router in `[out, in]` layout. Router logits use FP32 arithmetic even when the caller enables TF32 matmul. |
+| `top_k`, `e_score_correction_bias` | Integer in `[1, E]`, optional FP32 `[E]` | Rank experts by sigmoid score plus correction bias. The returned weights use the sigmoid scores. |
+| `norm_topk_prob`, `routed_scaling_factor` | Boolean, float | Optionally divide selected scores by their sum plus `1e-20`, then multiply by the scaling factor. |
+| `shift_state_pool`, `cu_seqlens`, `state_indices`, `validated_metadata` | BF16 `[slots, C]`, int32 `[B+1]`, int32 `[B]`, optional ticket | See [Packed Metadata Tickets](#packed-metadata-tickets). The pool must have separate storage from the inputs. |
+| `save_normalized` | Optional BF16 `[N, C]` | Receives the normalized rows. Its storage must be separate from other arguments. |
+| `quantize_fp8` | Boolean | Also emit E4M3 TokenShift rows and their dynamic scales. |
+
+Returns `(res_out, normed, flat, topk_weights, topk_indices, flat_fp8, flat_scale)`. The first three tensors are BF16 `[N, C]`. Routing weights are FP32 `[N, top_k]` and expert indices are int64 `[N, top_k]` in descending corrected-score order. Ties prefer lower expert indices. With `quantize_fp8=True`, the last two tensors are E4M3 `[N, C]` and FP32 `[N, 1]`. Both are `None` by default.
+
+With a live ticket, inactive rows carry NaNs in the BF16 outputs, zero routing weights, and expert index `0`. When FP8 output is enabled, inactive rows carry zero E4M3 values and a finite positive scale of `1e-12 / 448`. An invalid live ticket applies the same padding to all rows. Only valid active rows update the state pool and the optional `save_normalized` buffer.
+
+### `infer_cmix_deepembed_rosa_forward_varlen`
+
+```python
+infer_cmix_deepembed_rosa_forward_varlen(
+    routed_out, shared_out=None,
+    *, normed=None, input_ids=None, s_emb=None, s1=None, s2=None, s0=None,
+    rosa_tokens=None, rosa_emb=None, rosa_proj=None, residual=None,
+)
+```
+
+Starts from BF16 `routed_out [N, C]` and adds optional BF16 `shared_out [N, C]`. It applies the DeepEmbed multiplier, adds the ROSA projection, then adds optional BF16 `residual [N, C]`. Each stage preserves the BF16 rounding of the RWKV-7S forward pass. The operator returns a new BF16 tensor of shape `[N, C]`.
+
+| Optional group | Inputs |
+| --- | --- |
+| DeepEmbed | BF16 `normed [N, C]`, int32 or int64 `input_ids [N]`, BF16 `s_emb [V, R*R]` or `[V, R, R]`, `s1 [C, R]`, `s2 [R, C]`, and `s0 [C]`. The multiplier is `bmm((normed @ s1)[:, None], s_emb[input_ids].view(N, R, R)).squeeze(1) @ s2 + s0`. |
+| ROSA | int32 or int64 `rosa_tokens [N]`, BF16 `rosa_emb [V_rosa, D_rosa]`, and BF16 `rosa_proj [C, D_rosa]`. Negative token IDs contribute zero. In-range IDs select an embedding row for projection. |
+
+Provide all tensors in a group to enable that group. DeepEmbed IDs are in `[0, V)`, and nonnegative ROSA IDs are in `[0, V_rosa)`.
 
 ---
 

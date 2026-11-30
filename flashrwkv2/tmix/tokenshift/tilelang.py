@@ -168,6 +168,7 @@ def fused_post_norm_tokenshift(
 def _forward(
     channels: int, count: int, index_dtype: str,
     block: int = 256, use_status: bool = False, save_normalized: bool = False,
+    fill_inactive: bool = False,
 ):
     rows, batch = T.dynamic("rows, batch")
     threads = min(128, block // 2)
@@ -219,6 +220,12 @@ def _forward(
                             Y[m, row, channel] = current[c] + (
                                 previous[c] - current[c]
                             ) * T.cast(Mix[m, channel], "float32")
+            elif fill_inactive and row < rows:
+                for m in T.unroll(count):
+                    for c in T.Parallel(block):
+                        channel = bc * block + c
+                        if channel < channels:
+                            Y[m, row, channel] = T.float32(float("nan"))
             if row < batch and (not use_status or (Status[0] == 0 and row < Status[2])):
                 for c in T.Parallel(block):
                     channel = bc * block + c
@@ -419,6 +426,7 @@ def tokenshift(
     _check_cu: bool = False,
     _status: torch.Tensor | None = None,
     _save_normalized: torch.Tensor | None = None,
+    _fill_inactive: bool = False,
 ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
     """Mix packed rows with their predecessor, preserving differentiable state.
 
@@ -453,7 +461,7 @@ def tokenshift(
     else:
         block = _tokenshift_block(x, mixes, cu_seqlens, initial_shift, _status)
         save = _save_normalized is not None
-        options = (channels, mixes.shape[0], str(cu_seqlens.dtype).split('.')[-1], block, True, save)
+        options = (channels, mixes.shape[0], str(cu_seqlens.dtype).split('.')[-1], block, True, save, _fill_inactive)
         y, final = _forward(*options)(
             x, mixes, cu_seqlens, initial_shift, _status,
             _save_normalized if save else x[:0],
