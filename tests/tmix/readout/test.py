@@ -40,9 +40,16 @@ def _readout_prelinear_reference(wkv, r, k, v, r_k, ln_weight, ln_bias, gate, he
     ],
 )
 def test_readout_fp8_validates_inputs_before_projection(mode, rows, head_size, error):
-    from flashrwkv2 import infer_tmix_readout_w8a8_varlen, infer_tmix_readout_w8a16_varlen
+    from flashrwkv2 import (
+        infer_tmix_readout_wfp8e4m3_abf16_forward_varlen,
+        infer_tmix_readout_wfp8e4m3_afp8e4m3_forward_varlen,
+    )
 
-    operator = infer_tmix_readout_w8a16_varlen if mode == "w8a16" else infer_tmix_readout_w8a8_varlen
+    operator = (
+        infer_tmix_readout_wfp8e4m3_abf16_forward_varlen
+        if mode == "w8a16"
+        else infer_tmix_readout_wfp8e4m3_afp8e4m3_forward_varlen
+    )
     x = torch.empty(rows, 64, dtype=torch.bfloat16)
     vector = torch.empty(64, dtype=torch.bfloat16)
     invalid_weight = torch.empty(0)
@@ -107,9 +114,16 @@ def test_readout_inference_matches_reference(head_size: int, wkv_dtype: torch.dt
     ),
 )
 def test_readout_fp8_reference_and_graph(mode, rows, head_size, wkv_dtype, scale_shape, adapter):
-    from flashrwkv2 import infer_tmix_readout_w8a8_varlen, infer_tmix_readout_w8a16_varlen
+    from flashrwkv2 import (
+        infer_tmix_readout_wfp8e4m3_abf16_forward_varlen,
+        infer_tmix_readout_wfp8e4m3_afp8e4m3_forward_varlen,
+    )
 
-    operator = infer_tmix_readout_w8a16_varlen if mode == "w8a16" else infer_tmix_readout_w8a8_varlen
+    operator = (
+        infer_tmix_readout_wfp8e4m3_abf16_forward_varlen
+        if mode == "w8a16"
+        else infer_tmix_readout_wfp8e4m3_afp8e4m3_forward_varlen
+    )
     torch.manual_seed(20261201 + rows)
     heads = 3
     channels = heads * head_size

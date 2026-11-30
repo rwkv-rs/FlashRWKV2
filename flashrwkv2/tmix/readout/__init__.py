@@ -39,7 +39,7 @@ def infer_tmix_readout_forward_varlen(
 
 
 @torch.no_grad()
-def infer_tmix_readout_w8a16_varlen(
+def infer_tmix_readout_wfp8e4m3_abf16_forward_varlen(
     wkv_output: torch.Tensor,
     receptance: torch.Tensor,
     key: torch.Tensor,
@@ -59,7 +59,7 @@ def infer_tmix_readout_w8a16_varlen(
     max_seqlen: int | None = None,
     output_use_nora: bool = False,
 ) -> torch.Tensor:
-    """Packed TMix readout with BF16 activation and on-chip dequantized FP8 E4M3 output weight (W8A16)."""
+    """Packed TMix readout with BF16 activation and on-chip dequantized FP8 E4M3 output weight."""
     from .tilelang import readout_fp8
 
     del batch_size, max_seqlen
@@ -73,7 +73,7 @@ def infer_tmix_readout_w8a16_varlen(
 
 
 @torch.no_grad()
-def infer_tmix_readout_w8a8_varlen(
+def infer_tmix_readout_wfp8e4m3_afp8e4m3_forward_varlen(
     wkv_output: torch.Tensor,
     receptance: torch.Tensor,
     key: torch.Tensor,
@@ -93,7 +93,7 @@ def infer_tmix_readout_w8a8_varlen(
     max_seqlen: int | None = None,
     output_use_nora: bool = False,
 ) -> torch.Tensor:
-    """Packed TMix readout with fused per-token FP8 quantization and FP8 E4M3 output projection (W8A8)."""
+    """Packed TMix readout with fused per-token FP8 E4M3 activation quantization and FP8 E4M3 output projection."""
     from .tilelang import readout_fp8
 
     del batch_size, max_seqlen
@@ -110,7 +110,7 @@ from .pretrain import pretrain_tmix_readout_bf16
 
 __all__ = [
     "infer_tmix_readout_forward_varlen",
-    "infer_tmix_readout_w8a8_varlen",
-    "infer_tmix_readout_w8a16_varlen",
+    "infer_tmix_readout_wfp8e4m3_abf16_forward_varlen",
+    "infer_tmix_readout_wfp8e4m3_afp8e4m3_forward_varlen",
     "pretrain_tmix_readout_bf16",
 ]

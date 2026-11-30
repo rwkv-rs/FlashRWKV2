@@ -23,9 +23,9 @@ def _extension():
 
 
 from .cmix import (
-    infer_cmix_deepembed_rosa_epilogue_varlen,
+    infer_cmix_deepembed_rosa_forward_varlen,
     infer_cmix_forward_varlen,
-    infer_cmix_moe_prep_varlen,
+    infer_cmix_postnorm_tokenshift_forward_varlen,
     pretrain_cmix_bf16,
 )
 from .embedding import infer_embedding_ln0_forward_varlen
@@ -43,8 +43,8 @@ from .sampling import (
 )
 from .tmix.readout import (
     infer_tmix_readout_forward_varlen,
-    infer_tmix_readout_w8a8_varlen,
-    infer_tmix_readout_w8a16_varlen,
+    infer_tmix_readout_wfp8e4m3_abf16_forward_varlen,
+    infer_tmix_readout_wfp8e4m3_afp8e4m3_forward_varlen,
     pretrain_tmix_readout_bf16,
 )
 from .tmix.tokenshift import (
@@ -62,28 +62,28 @@ from .tmix.wkv7 import (
 )
 from .tmix.wkv_prepare import (
     infer_tmix_wkv_prepare_forward_varlen,
-    infer_tmix_wkv_prepare_w8a8_varlen,
-    infer_tmix_wkv_prepare_w8a16_varlen,
+    infer_tmix_wkv_prepare_wfp8e4m3_abf16_forward_varlen,
+    infer_tmix_wkv_prepare_wfp8e4m3_afp8e4m3_forward_varlen,
     pretrain_tmix_wkv_prepare_bf16,
 )
 
 __all__ = [
-    "infer_cmix_deepembed_rosa_epilogue_varlen",
+    "infer_cmix_deepembed_rosa_forward_varlen",
     "infer_cmix_forward_varlen",
-    "infer_cmix_moe_prep_varlen",
+    "infer_cmix_postnorm_tokenshift_forward_varlen",
     "infer_embedding_ln0_forward_varlen",
     "infer_head_linear_all_forward_varlen",
     "infer_post_norm_output_forward_varlen",
     "infer_sampling_six_parameter_forward_varlen",
     "infer_tmix_postnorm_tokenshift_forward_varlen",
     "infer_tmix_readout_forward_varlen",
-    "infer_tmix_readout_w8a8_varlen",
-    "infer_tmix_readout_w8a16_varlen",
+    "infer_tmix_readout_wfp8e4m3_abf16_forward_varlen",
+    "infer_tmix_readout_wfp8e4m3_afp8e4m3_forward_varlen",
     "infer_tmix_wkv7_recurrent_fp16_forward_varlen",
     "infer_tmix_wkv7_recurrent_fp32io16_forward_varlen",
     "infer_tmix_wkv_prepare_forward_varlen",
-    "infer_tmix_wkv_prepare_w8a8_varlen",
-    "infer_tmix_wkv_prepare_w8a16_varlen",
+    "infer_tmix_wkv_prepare_wfp8e4m3_abf16_forward_varlen",
+    "infer_tmix_wkv_prepare_wfp8e4m3_afp8e4m3_forward_varlen",
     "prepare_tmix_wkv7_recurrent_fp16_state_from_tensor",
     "prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor",
     "prepare_tmix_wkv7_recurrent_metadata",

@@ -494,7 +494,7 @@ def test_cmix_invalid_projection_preserves_t1_shift_state():
     ((4096, 224, 4, True, True), (256, 360, 6, False, False), (256, 60, 6, True, False)),
 )
 def test_cmix_moe_prep_reference_and_packed_decode_parity(channels, experts, top_k, quantize, normalize):
-    from flashrwkv2 import infer_cmix_moe_prep_varlen
+    from flashrwkv2 import infer_cmix_postnorm_tokenshift_forward_varlen
 
     torch.manual_seed(20261129 + experts)
     rows = 6
@@ -516,7 +516,7 @@ def test_cmix_moe_prep_reference_and_packed_decode_parity(channels, experts, top
     saved = torch.full_like(x, 123)
 
     def run(metadata=ticket):
-        return infer_cmix_moe_prep_varlen(
+        return infer_cmix_postnorm_tokenshift_forward_varlen(
             x, res, weight, bias, x_k, router, top_k,
             shift_state_pool=state, cu_seqlens=cu, state_indices=slots, validated_metadata=metadata,
             e_score_correction_bias=correction, routed_scaling_factor=scaling, norm_topk_prob=normalize,
@@ -559,7 +559,7 @@ def test_cmix_moe_prep_reference_and_packed_decode_parity(channels, experts, top
     decode = initial.clone()
     one = cu.new_tensor([0, 1])
     for row, sequence in enumerate((0, 0, 1, 2, 2, 2)):
-        decoded = infer_cmix_moe_prep_varlen(
+        decoded = infer_cmix_postnorm_tokenshift_forward_varlen(
             x[row:row + 1], res[row:row + 1], weight, bias, x_k, router, top_k,
             shift_state_pool=decode, cu_seqlens=one, state_indices=slots[sequence:sequence + 1],
             max_seqlen=1, quantize_fp8=quantize,
@@ -594,7 +594,7 @@ def test_cmix_moe_prep_reference_and_packed_decode_parity(channels, experts, top
 
 
 def test_cmix_moe_prep_rejects_invalid_inputs_before_state_write():
-    from flashrwkv2 import infer_cmix_moe_prep_varlen
+    from flashrwkv2 import infer_cmix_postnorm_tokenshift_forward_varlen
 
     rows, channels, experts = 2, 64, 28
     x = _bf16((rows, channels))
@@ -609,7 +609,7 @@ def test_cmix_moe_prep_rejects_invalid_inputs_before_state_write():
     )
 
     def run(router_weight=router, top_k=4, **kwargs):
-        return infer_cmix_moe_prep_varlen(
+        return infer_cmix_postnorm_tokenshift_forward_varlen(
             x, x, vector, vector, vector, router_weight, top_k,
             shift_state_pool=state, cu_seqlens=cu, state_indices=slots, validated_metadata=ticket, **kwargs,
         )
@@ -638,7 +638,7 @@ def test_cmix_moe_prep_rejects_invalid_inputs_before_state_write():
 @pytest.mark.racecheck
 @pytest.mark.parametrize("length", (1, 10))
 def test_cmix_moe_prep_live_graph_initializes_inactive_rows(length):
-    from flashrwkv2 import infer_cmix_moe_prep_varlen
+    from flashrwkv2 import infer_cmix_postnorm_tokenshift_forward_varlen
 
     torch.manual_seed(20261214)
     batch, channels, experts, top_k = 4, 128, 224, 4
@@ -659,7 +659,7 @@ def test_cmix_moe_prep_live_graph_initializes_inactive_rows(length):
             sequence_capacity=batch, max_seqlen_capacity=length,
             num_active_tokens=active_rows, num_active_sequences=active_seqs,
         )
-        result = infer_cmix_moe_prep_varlen(
+        result = infer_cmix_postnorm_tokenshift_forward_varlen(
             x, res, weight, bias, mix, router, top_k, shift_state_pool=state,
             cu_seqlens=cu, state_indices=slots, validated_metadata=ticket,
             save_normalized=saved, quantize_fp8=True,
@@ -721,7 +721,7 @@ def test_cmix_moe_prep_live_graph_initializes_inactive_rows(length):
 
 
 def test_cmix_moe_prefill_keeps_router_fp32_under_tf32_and_autocast(monkeypatch):
-    from flashrwkv2 import infer_cmix_moe_prep_varlen
+    from flashrwkv2 import infer_cmix_postnorm_tokenshift_forward_varlen
 
     torch.manual_seed(20261206)
     rows, channels, experts, top_k = 37, 65, 28, 4
@@ -735,7 +735,7 @@ def test_cmix_moe_prefill_keeps_router_fp32_under_tf32_and_autocast(monkeypatch)
     ticket = prepare_tmix_wkv7_recurrent_metadata(cu, slots, total_tokens=rows, state_pool_size=1, max_seqlen=rows)
 
     def run():
-        return infer_cmix_moe_prep_varlen(
+        return infer_cmix_postnorm_tokenshift_forward_varlen(
             x, x, weight, bias, mix, router, top_k,
             shift_state_pool=state, cu_seqlens=cu, state_indices=slots, validated_metadata=ticket,
             quantize_fp8=True,
@@ -757,7 +757,7 @@ def test_cmix_moe_prefill_keeps_router_fp32_under_tf32_and_autocast(monkeypatch)
 def test_cmix_moe_prefill_preserves_fp32_router_rank_with_legacy_tf32(monkeypatch):
     from types import SimpleNamespace
 
-    from flashrwkv2 import infer_cmix_moe_prep_varlen
+    from flashrwkv2 import infer_cmix_postnorm_tokenshift_forward_varlen
 
     rows, channels, experts = 577, 129, 130
     x = torch.linspace(-1, 1, channels, device="cuda", dtype=torch.bfloat16).repeat(rows, 1)
@@ -777,7 +777,7 @@ def test_cmix_moe_prefill_preserves_fp32_router_rank_with_legacy_tf32(monkeypatc
     else:
         monkeypatch.setattr(matmul, "allow_tf32", True)
     monkeypatch.setattr(torch.backends.cuda, "matmul", SimpleNamespace(allow_tf32=True))
-    _, _, flat, weights, indices, _, _ = infer_cmix_moe_prep_varlen(
+    _, _, flat, weights, indices, _, _ = infer_cmix_postnorm_tokenshift_forward_varlen(
         x, torch.zeros_like(x), torch.ones_like(zero), zero, zero, router, 1,
         shift_state_pool=state, cu_seqlens=cu, state_indices=slots, validated_metadata=ticket,
         norm_topk_prob=False,
@@ -794,7 +794,7 @@ def test_cmix_moe_prefill_preserves_fp32_router_rank_with_legacy_tf32(monkeypatc
      (37, True, False, False, True), (64, False, True, False, False)),
 )
 def test_cmix_deepembed_rosa_epilogue_reference_and_graph(rows, deepembed, rosa, shared, residual):
-    from flashrwkv2 import infer_cmix_deepembed_rosa_epilogue_varlen
+    from flashrwkv2 import infer_cmix_deepembed_rosa_forward_varlen
 
     torch.manual_seed(20261202 + rows)
     channels, rank, rosa_dim, vocab = 128, 16, 128, 13
@@ -828,7 +828,7 @@ def test_cmix_deepembed_rosa_epilogue_reference_and_graph(rows, deepembed, rosa,
         expected = (expected.float() + res.float()).bfloat16()
 
     def run():
-        return infer_cmix_deepembed_rosa_epilogue_varlen(routed, shared_out, residual=res, **options)
+        return infer_cmix_deepembed_rosa_forward_varlen(routed, shared_out, residual=res, **options)
 
     with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=rows > 32):
         actual = run()
@@ -843,5 +843,5 @@ def test_cmix_deepembed_rosa_epilogue_reference_and_graph(rows, deepembed, rosa,
     if rosa and not deepembed:
         assert torch.equal(actual, routed)
     if rows == 1:
-        copy = infer_cmix_deepembed_rosa_epilogue_varlen(routed)
+        copy = infer_cmix_deepembed_rosa_forward_varlen(routed)
         assert torch.equal(copy, routed) and copy.data_ptr() != routed.data_ptr()

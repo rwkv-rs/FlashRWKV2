@@ -20,7 +20,11 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--tokens", type=int, default=1)
     parser.add_argument("--channels", type=int, default=4096)
-    parser.add_argument("--operator", choices=("infer", "infer-w8a16", "infer-w8a8", "pretrain"), default="infer")
+    parser.add_argument(
+        "--operator",
+        choices=("infer", "infer-wfp8e4m3-abf16", "infer-wfp8e4m3-afp8e4m3", "pretrain"),
+        default="infer",
+    )
     parser.add_argument("--backward", action="store_true")
     parser.add_argument("--adapter-rank", type=int, default=0)
     parser.add_argument("--tune", action="store_true")
@@ -43,7 +47,7 @@ def main() -> None:
         raise ValueError("adapter-rank requires the pretrain operator")
     if args.operator != "pretrain" and args.backward:
         raise ValueError("the inference readout does not support backward")
-    if args.operator in ("infer-w8a16", "infer-w8a8") and (not tilelang or args.tune):
+    if args.operator in ("infer-wfp8e4m3-abf16", "infer-wfp8e4m3-afp8e4m3") and (not tilelang or args.tune):
         raise ValueError(f"{args.operator} requires TileLang and uses fixed kernel configurations")
 
     if args.operator != "pretrain":
@@ -62,16 +66,16 @@ def main() -> None:
         tune_inputs = (*packed[:4], *affine, packed[4])
         projection = {"output_weight": output_weight}
 
-        if args.operator in ("infer-w8a16", "infer-w8a8"):
+        if args.operator in ("infer-wfp8e4m3-abf16", "infer-wfp8e4m3-afp8e4m3"):
             from flashrwkv2.tmix.readout import (
-                infer_tmix_readout_w8a8_varlen,
-                infer_tmix_readout_w8a16_varlen,
+                infer_tmix_readout_wfp8e4m3_abf16_forward_varlen,
+                infer_tmix_readout_wfp8e4m3_afp8e4m3_forward_varlen,
             )
 
             fp8_operator = (
-                infer_tmix_readout_w8a16_varlen
-                if args.operator == "infer-w8a16"
-                else infer_tmix_readout_w8a8_varlen
+                infer_tmix_readout_wfp8e4m3_abf16_forward_varlen
+                if args.operator == "infer-wfp8e4m3-abf16"
+                else infer_tmix_readout_wfp8e4m3_afp8e4m3_forward_varlen
             )
             output_scale = output_weight.float().abs().amax(dim=1).clamp_min(1e-12) / 448.0
             fp8_weight = (output_weight.float() / output_scale[:, None]).clamp(-448, 448).to(torch.float8_e4m3fn)

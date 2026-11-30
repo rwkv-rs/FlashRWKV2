@@ -32,7 +32,10 @@ def _torch_linear(x, weight, a=None, b=None):
 
 
 def benchmark_moe_glue(args):
-    from flashrwkv2.cmix import infer_cmix_deepembed_rosa_epilogue_varlen, infer_cmix_moe_prep_varlen
+    from flashrwkv2.cmix import (
+        infer_cmix_deepembed_rosa_forward_varlen,
+        infer_cmix_postnorm_tokenshift_forward_varlen,
+    )
 
     if args.implementation != "tilelang" or args.backward or args.tune or args.adapter_rank:
         raise ValueError("MoE glue benchmarks require the TileLang inference package")
@@ -44,7 +47,7 @@ def benchmark_moe_glue(args):
         return torch.randn(shape, device="cuda", dtype=torch.bfloat16).mul_(scale)
 
     reset = None
-    if args.operator == "moe-prep":
+    if args.operator == "postnorm-tokenshift":
         x, res = (bf16(rows, channels) for _ in range(2))
         weight, bias, mix = (bf16(channels) for _ in range(3))
         weight.add_(1)
@@ -62,7 +65,7 @@ def benchmark_moe_glue(args):
             state.copy_(initial)
 
         def run():
-            return infer_cmix_moe_prep_varlen(
+            return infer_cmix_postnorm_tokenshift_forward_varlen(
                 x, res, weight, bias, mix, router, args.top_k,
                 shift_state_pool=state, cu_seqlens=cu, state_indices=slots, validated_metadata=ticket,
                 e_score_correction_bias=correction, quantize_fp8=args.quantize_fp8,
@@ -97,7 +100,7 @@ def benchmark_moe_glue(args):
         rosa_emb, rosa_proj = bf16(vocab, rosa_dim), bf16(channels, rosa_dim, scale=0.02)
 
         def run():
-            return infer_cmix_deepembed_rosa_epilogue_varlen(
+            return infer_cmix_deepembed_rosa_forward_varlen(
                 routed, shared, normed=normed, input_ids=input_ids, s_emb=emb, s1=s1, s2=s2, s0=s0,
                 rosa_tokens=rosa_tokens, rosa_emb=rosa_emb, rosa_proj=rosa_proj, residual=res,
             )
@@ -417,7 +420,7 @@ def main():
     )
     parser.add_argument(
         "--operator",
-        choices=("infer", "pretrain", "stateful", "torch", "moe-prep", "deepembed-rosa"),
+        choices=("infer", "pretrain", "stateful", "torch", "postnorm-tokenshift", "deepembed-rosa"),
         default="infer",
     )
     parser.add_argument("--backward", action="store_true")
@@ -465,7 +468,7 @@ def main():
         case = argparse.Namespace(
             **{**vars(args), "batch": batch, "seqlen": seqlen, "channels": channels}
         )
-        run = benchmark_moe_glue if args.operator in ("moe-prep", "deepembed-rosa") else benchmark
+        run = benchmark_moe_glue if args.operator in ("postnorm-tokenshift", "deepembed-rosa") else benchmark
         print(json.dumps(run(case)))
 
 

@@ -144,7 +144,7 @@ def _check_moe_tensor(name, tensor, anchor, shape, dtypes=(torch.bfloat16,)):
 
 
 @torch.no_grad()
-def infer_cmix_moe_prep_varlen(
+def infer_cmix_postnorm_tokenshift_forward_varlen(
     x: torch.Tensor,
     res: torch.Tensor,
     weight: torch.Tensor,
@@ -254,7 +254,7 @@ def infer_cmix_moe_prep_varlen(
 
 
 @torch.no_grad()
-def infer_cmix_deepembed_rosa_epilogue_varlen(
+def infer_cmix_deepembed_rosa_forward_varlen(
     routed_out: torch.Tensor,
     shared_out: torch.Tensor | None = None,
     *,
@@ -311,8 +311,8 @@ def infer_cmix_deepembed_rosa_epilogue_varlen(
 
 
 __all__ = [
-    "infer_cmix_deepembed_rosa_epilogue_varlen",
+    "infer_cmix_deepembed_rosa_forward_varlen",
     "infer_cmix_forward_varlen",
-    "infer_cmix_moe_prep_varlen",
+    "infer_cmix_postnorm_tokenshift_forward_varlen",
     "pretrain_cmix_bf16",
 ]

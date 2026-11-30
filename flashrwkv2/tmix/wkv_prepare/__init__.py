@@ -113,7 +113,7 @@ def _infer_fp8_varlen(
 
 
 @torch.no_grad()
-def infer_tmix_wkv_prepare_w8a16_varlen(
+def infer_tmix_wkv_prepare_wfp8e4m3_abf16_forward_varlen(
     x_r: torch.Tensor, x_w: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor, x_a: torch.Tensor, x_g: torch.Tensor,
     receptance_weight: torch.Tensor, key_weight: torch.Tensor, value_weight: torch.Tensor,
     w1: torch.Tensor | None, a1: torch.Tensor | None, g1: torch.Tensor | None, v1: torch.Tensor | None,
@@ -133,7 +133,7 @@ def infer_tmix_wkv_prepare_w8a16_varlen(
     receptance_use_nora: bool = False, key_use_nora: bool = False, value_use_nora: bool = False,
     head_size: int = 64, batch_size: int = 1, max_seqlen: int | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    """Prepare packed WKV7 inputs with BF16 activations and on-chip dequantized FP8 R/K/V weights (W8A16)."""
+    """Prepare packed WKV7 inputs with BF16 activations and on-chip dequantized FP8 E4M3 R/K/V weights."""
     del batch_size, max_seqlen
     return _infer_fp8_varlen(
         x_r, x_w, x_k, x_v, x_a, x_g,
@@ -155,7 +155,7 @@ def infer_tmix_wkv_prepare_w8a16_varlen(
 
 
 @torch.no_grad()
-def infer_tmix_wkv_prepare_w8a8_varlen(
+def infer_tmix_wkv_prepare_wfp8e4m3_afp8e4m3_forward_varlen(
     x_r: torch.Tensor, x_w: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor, x_a: torch.Tensor, x_g: torch.Tensor,
     receptance_weight: torch.Tensor, key_weight: torch.Tensor, value_weight: torch.Tensor,
     w1: torch.Tensor | None, a1: torch.Tensor | None, g1: torch.Tensor | None, v1: torch.Tensor | None,
@@ -175,7 +175,7 @@ def infer_tmix_wkv_prepare_w8a8_varlen(
     receptance_use_nora: bool = False, key_use_nora: bool = False, value_use_nora: bool = False,
     head_size: int = 64, batch_size: int = 1, max_seqlen: int | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    """Prepare packed WKV7 inputs with dynamic per-token FP8 activations and FP8 R/K/V weights (W8A8)."""
+    """Prepare packed WKV7 inputs with dynamic per-token FP8 E4M3 activations and FP8 E4M3 R/K/V weights."""
     del batch_size, max_seqlen
     return _infer_fp8_varlen(
         x_r, x_w, x_k, x_v, x_a, x_g,
@@ -231,7 +231,7 @@ def pretrain_tmix_wkv_prepare_bf16(
 
 __all__ = [
     "infer_tmix_wkv_prepare_forward_varlen",
-    "infer_tmix_wkv_prepare_w8a8_varlen",
-    "infer_tmix_wkv_prepare_w8a16_varlen",
+    "infer_tmix_wkv_prepare_wfp8e4m3_abf16_forward_varlen",
+    "infer_tmix_wkv_prepare_wfp8e4m3_afp8e4m3_forward_varlen",
     "pretrain_tmix_wkv_prepare_bf16",
 ]

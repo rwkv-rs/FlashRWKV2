@@ -337,9 +337,16 @@ def test_wkv_prepare_projection_lora_matches_reference_and_fails_closed():
     ),
 )
 def test_wkv_prepare_fp8_reference_and_graph(mode, rows, scale_shape, head_size, later_layer, adapter):
-    from flashrwkv2 import infer_tmix_wkv_prepare_w8a8_varlen, infer_tmix_wkv_prepare_w8a16_varlen
+    from flashrwkv2 import (
+        infer_tmix_wkv_prepare_wfp8e4m3_abf16_forward_varlen,
+        infer_tmix_wkv_prepare_wfp8e4m3_afp8e4m3_forward_varlen,
+    )
 
-    operator = infer_tmix_wkv_prepare_w8a16_varlen if mode == "w8a16" else infer_tmix_wkv_prepare_w8a8_varlen
+    operator = (
+        infer_tmix_wkv_prepare_wfp8e4m3_abf16_forward_varlen
+        if mode == "w8a16"
+        else infer_tmix_wkv_prepare_wfp8e4m3_afp8e4m3_forward_varlen
+    )
     torch.manual_seed(20261129 + rows)
     channels = 2 * head_size
     shifted, dense, rank_in, rank_out, vectors, first = _inputs(rows, channels, 32, later_layer)
