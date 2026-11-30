@@ -18,6 +18,7 @@ from ..._internal.linear import (
     _forward,
     _projection_config,
     adapter_linear,
+    check_adapter_parameters,
     linear_input_vjp,
 )
 from ..kk_pre.tilelang import prepare as prepare_key
@@ -27,6 +28,22 @@ from ..vres_gate.tilelang import vres
 _ACT_IDENTITY, _ACT_TANH, _ACT_SIGMOID = 0, 1, 2
 _ACT_NAMES = {_ACT_IDENTITY: "identity", _ACT_TANH: "tanh", _ACT_SIGMOID: "sigmoid"}
 _RAW_NONE, _RAW_ACTIVATED_BF16, _RAW_ALL_FP32 = 0, 1, 2
+
+
+def _check_lowrank_shapes(channels, w1, w2, a1, a2, g1, g2, v_first, v0, v1, v2):
+    lowrank_pairs = (("w", w1, w2), ("a", a1, a2), ("g", g1, g2))
+    if v_first is not None:
+        if v0 is None or v1 is None or v2 is None:
+            raise ValueError("v0, v1, and v2 are required with v_first")
+        lowrank_pairs += (("v", v1, v2),)
+    for name, first, second in lowrank_pairs:
+        if (
+            first.ndim != 2
+            or first.shape[0] == 0
+            or first.shape[1] != channels
+            or second.shape != (channels, first.shape[0])
+        ):
+            raise ValueError(f"{name} lowrank weights must have shapes [R,C] and [C,R]")
 
 
 def prepare(
@@ -70,19 +87,7 @@ def prepare(
         for weight in (receptance_weight, key_weight, value_weight)
     ):
         raise ValueError("WKV preparation R/K/V weights must have shape [C,C]")
-    lowrank_pairs = (("w", w1, w2), ("a", a1, a2), ("g", g1, g2))
-    if v_first is not None:
-        if v0 is None or v1 is None or v2 is None:
-            raise ValueError("v0, v1, and v2 are required with v_first")
-        lowrank_pairs += (("v", v1, v2),)
-    for name, first, second in lowrank_pairs:
-        if (
-            first.ndim != 2
-            or first.shape[0] == 0
-            or first.shape[1] != channels
-            or second.shape != (channels, first.shape[0])
-        ):
-            raise ValueError(f"{name} lowrank weights must have shapes [R,C] and [C,R]")
+    _check_lowrank_shapes(channels, w1, w2, a1, a2, g1, g2, v_first, v0, v1, v2)
     dense_inputs = (x_r, x_k, x_v)
     dense_weights = (receptance_weight, key_weight, value_weight)
     projected = _grouped_linear(
@@ -94,6 +99,65 @@ def prepare(
             dense_inputs, dense_weights, adapters, projected, strict=True
         )
     )
+    return _finish_prepare(
+        r, key, value, x_w, x_a, x_g, x_v, w1, w2, a1, a2, g1, g2,
+        k_k, a0, k_a, w0, v_first, v0, v1, v2, head_size,
+    )
+
+
+def prepare_fp8(
+    x_r, x_w, x_k, x_v, x_a, x_g, weights, weight_scales, w1, w2, a1, a2, g1, g2,
+    *, k_k, a0, k_a, v_first, v0, v1, v2, head_size, w8a16, adapters,
+):
+    from ..._internal.fp8 import (
+        quantize_rows,
+        validate_weight,
+        w8a8_linear,
+        w8a16_grouped_linear,
+    )
+
+    if x_r.ndim != 2 or x_r.numel() == 0:
+        raise ValueError("FP8 WKV preparation expects nonempty packed inputs [N,C]")
+    rows, channels = x_r.shape
+    if head_size not in (64, 128, 256) or channels % head_size:
+        raise ValueError("C must be a multiple of head_size (64, 128, or 256)")
+    for x in (x_r, x_w, x_k, x_v, x_a, x_g):
+        if (
+            x.shape != x_r.shape or x.dtype != torch.bfloat16 or not x.is_cuda
+            or x.device != x_r.device or not x.is_contiguous()
+        ):
+            raise ValueError("FP8 WKV inputs must be contiguous CUDA BF16 [N,C] on the same device")
+    for name, weight, scale in zip(("receptance", "key", "value"), weights, weight_scales, strict=True):
+        validate_weight(weight, scale, x_r, f"{name}_weight")
+    _check_lowrank_shapes(channels, w1, w2, a1, a2, g1, g2, v_first, v0, v1, v2)
+    adapters = tuple(
+        (a, b, check_adapter_parameters(a, b, scale, weight, x_r.device), nora)
+        for weight, (a, b, scale, nora) in zip(weights, adapters, strict=True)
+    )
+
+    dense_inputs = (x_r, x_k, x_v)
+    if w8a16:
+        projected = w8a16_grouped_linear(dense_inputs, weights, weight_scales)
+    else:
+        quantized = quantize_rows(*dense_inputs, pad_rows=True)
+        projected = tuple(
+            w8a8_linear(x, x_scale, weight, scale, rows)
+            for (x, x_scale), weight, scale in zip(quantized, weights, weight_scales, strict=True)
+        )
+    r, key, value = (
+        adapter_linear(x, weight, a, b, scale, nora, base_result=base, _validated=True)
+        for x, weight, (a, b, scale, nora), base in zip(dense_inputs, weights, adapters, projected, strict=True)
+    )
+    return _finish_prepare(
+        r, key, value, x_w, x_a, x_g, x_v, w1, w2, a1, a2, g1, g2,
+        k_k, a0, k_a, None, v_first, v0, v1, v2, head_size,
+    )
+
+
+def _finish_prepare(
+    r, key, value, x_w, x_a, x_g, x_v, w1, w2, a1, a2, g1, g2,
+    k_k, a0, k_a, w0, v_first, v0, v1, v2, head_size,
+):
     inputs, first_weights = (x_w, x_a, x_g), (w1, a1, g1)
     second_weights = (w2, a2, g2)
     kinds, biases = (_ACT_TANH, _ACT_IDENTITY, _ACT_SIGMOID), (w0, a0, None)

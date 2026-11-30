@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 from _timing import measure_cuda
 
 import flashrwkv2
@@ -28,6 +29,104 @@ def _torch_linear(x, weight, a=None, b=None):
             output.float() + features.float() @ b.bfloat16().float().t()
         ).bfloat16()
     return output
+
+
+def benchmark_moe_glue(args):
+    from flashrwkv2.cmix import (
+        infer_cmix_deepembed_rosa_forward_varlen,
+        infer_cmix_postnorm_tokenshift_forward_varlen,
+    )
+
+    if args.implementation != "tilelang" or args.backward or args.tune or args.adapter_rank:
+        raise ValueError("MoE glue benchmarks require the TileLang inference package")
+    torch.manual_seed(args.seed)
+    batch, length, channels = args.batch, args.seqlen, args.channels
+    rows = batch * length
+
+    def bf16(*shape, scale=0.2):
+        return torch.randn(shape, device="cuda", dtype=torch.bfloat16).mul_(scale)
+
+    reset = None
+    if args.operator == "postnorm-tokenshift":
+        x, res = (bf16(rows, channels) for _ in range(2))
+        weight, bias, mix = (bf16(channels) for _ in range(3))
+        weight.add_(1)
+        router = torch.randn(args.experts, channels, device="cuda").mul_(0.02)
+        correction = torch.randn(args.experts, device="cuda").mul_(0.1)
+        initial = bf16(batch, channels)
+        state = initial.clone()
+        cu = torch.arange(0, rows + 1, length, device="cuda", dtype=torch.int32)
+        slots = torch.arange(batch, device="cuda", dtype=torch.int32)
+        ticket = prepare_tmix_wkv7_recurrent_metadata(
+            cu, slots, total_tokens=rows, state_pool_size=batch, max_seqlen=length,
+        )
+
+        def reset():
+            state.copy_(initial)
+
+        def run():
+            return infer_cmix_postnorm_tokenshift_forward_varlen(
+                x, res, weight, bias, mix, router, args.top_k,
+                shift_state_pool=state, cu_seqlens=cu, state_indices=slots, validated_metadata=ticket,
+                e_score_correction_bias=correction, quantize_fp8=args.quantize_fp8,
+            )
+
+        def eager():
+            summed = x + res
+            normed = F.layer_norm(summed, (channels,), weight, bias)
+            normed_batch = normed.view(batch, length, channels)
+            previous = state if length == 1 else torch.cat((state[:, None], normed_batch[:, :-1]), dim=1).view_as(x)
+            h = normed.float()
+            flat = (h + (previous.float() - h) * mix.float()).bfloat16()
+            state.copy_(normed_batch[:, -1])
+            scores = F.linear(flat.float(), router).sigmoid()
+            indices = (scores + correction).topk(args.top_k, dim=-1, sorted=False).indices
+            weights = scores.gather(1, indices)
+            weights = weights / (weights.sum(-1, keepdim=True) + 1e-20)
+            quantized = scale = None
+            if args.quantize_fp8:
+                values = flat.float()
+                scale = values.abs().amax(-1, keepdim=True).clamp_min(1e-12) / 448.0
+                quantized = (values / scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+            return summed, normed, flat, weights, indices, quantized, scale
+    else:
+        vocab, rank, rosa_dim = 65536, args.deepembed_rank, args.rosa_dim
+        routed, shared, res, normed = (bf16(rows, channels) for _ in range(4))
+        input_ids = torch.randint(vocab, (rows,), device="cuda")
+        rosa_tokens = torch.randint(vocab, (rows,), device="cuda")
+        rosa_tokens[::4] = -1
+        emb = bf16(vocab, rank * rank, scale=0.02)
+        s1, s2, s0 = bf16(channels, rank, scale=0.02), bf16(rank, channels, scale=0.02), bf16(channels).add_(1)
+        rosa_emb, rosa_proj = bf16(vocab, rosa_dim), bf16(channels, rosa_dim, scale=0.02)
+
+        def run():
+            return infer_cmix_deepembed_rosa_forward_varlen(
+                routed, shared, normed=normed, input_ids=input_ids, s_emb=emb, s1=s1, s2=s2, s0=s0,
+                rosa_tokens=rosa_tokens, rosa_emb=rosa_emb, rosa_proj=rosa_proj, residual=res,
+            )
+
+        def eager():
+            ss = torch.bmm((normed @ s1).unsqueeze(1), emb[input_ids].view(rows, rank, rank)).squeeze(1)
+            out = (routed + shared) * ((ss @ s2) + s0)
+            rosa = F.linear(rosa_emb[rosa_tokens.clamp_min(0)], rosa_proj)
+            return out + rosa.masked_fill(rosa_tokens[:, None] < 0, 0) + res
+
+    return {
+        "operator": args.operator,
+        "profile": f"batch={batch}/seqlen={length}/channels={channels}",
+        "experts": args.experts,
+        "top_k": args.top_k,
+        "deepembed_rank": args.deepembed_rank,
+        "rosa_dim": args.rosa_dim,
+        "quantize_fp8": args.quantize_fp8,
+        "fp32_matmul_precision": args.matmul_precision,
+        **{
+            label: measure_cuda(
+                call, timing_mode=args.timing_mode, before_batch=reset, launches_per_batch=100,
+            )
+            for label, call in (("tilelang", run), ("torch", eager))
+        },
+    }
 
 
 def benchmark(args):
@@ -321,7 +420,7 @@ def main():
     )
     parser.add_argument(
         "--operator",
-        choices=("infer", "pretrain", "stateful", "torch"),
+        choices=("infer", "pretrain", "stateful", "torch", "postnorm-tokenshift", "deepembed-rosa"),
         default="infer",
     )
     parser.add_argument("--backward", action="store_true")
@@ -335,12 +434,27 @@ def main():
     )
     parser.add_argument("--timing-mode", choices=("eager", "graph"), default="eager")
     parser.add_argument("--seed", type=int, default=113)
+    parser.add_argument("--experts", type=int, default=224)
+    parser.add_argument("--top-k", type=int, default=4)
+    parser.add_argument("--deepembed-rank", type=int, default=16)
+    parser.add_argument("--rosa-dim", type=int, default=128)
+    parser.add_argument("--quantize-fp8", action="store_true")
+    parser.add_argument(
+        "--matmul-precision", choices=("ieee", "tf32"),
+        help="set the PyTorch FP32 matmul mode for the benchmark process",
+    )
     parser.add_argument(
         "--sweep",
         action="store_true",
         help="emit JSONL over model widths and decode/prefill batches",
     )
     args = parser.parse_args()
+    if args.matmul_precision is not None:
+        matmul = torch.backends.cuda.matmul
+        if hasattr(matmul, "fp32_precision"):
+            matmul.fp32_precision = args.matmul_precision
+        else:
+            matmul.allow_tf32 = args.matmul_precision == "tf32"
     if args.timing_mode == "graph":
         torch.cuda.set_stream(torch.cuda.Stream())
     cases = [(args.batch, args.seqlen, args.channels)]
@@ -354,7 +468,8 @@ def main():
         case = argparse.Namespace(
             **{**vars(args), "batch": batch, "seqlen": seqlen, "channels": channels}
         )
-        print(json.dumps(benchmark(case)))
+        run = benchmark_moe_glue if args.operator in ("postnorm-tokenshift", "deepembed-rosa") else benchmark
+        print(json.dumps(run(case)))
 
 
 if __name__ == "__main__":

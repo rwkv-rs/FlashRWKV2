@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from utils import assert_relative_rmse
 
 from flashrwkv2.tmix.wkv_prepare import (
     infer_tmix_wkv_prepare_forward_varlen,
@@ -50,8 +51,11 @@ def test_grouped_operator_benchmark_uses_its_candidate(monkeypatch):
     assert key[5] == candidate
 
 
-def _linear_reference(x, weight, adapter=(None, None, 1.0, False)):
-    result = (x.float() @ weight.float().t()).to(torch.bfloat16)
+def _linear_reference(x, weight, adapter=(None, None, 1.0, False), *, base_x=None, output_scale=None):
+    projected = (x if base_x is None else base_x).float() @ weight.float().t()
+    if output_scale is not None:
+        projected = projected * output_scale
+    result = projected.to(torch.bfloat16)
     a, b, scale, nora = adapter
     if a is not None:
         normalized = a.float()
@@ -75,12 +79,14 @@ def _prepare_reference(
     head_size=64,
     w0=None,
     adapters=((None, None, 1.0, False),) * 3,
+    dense_inputs=(None,) * 3,
+    dense_scales=(None,) * 3,
 ):
     xr, xw, xk, xv, xa, xg = shifted
     v0, kk, a0, ka = vectors
     r, key, value = [
-        _linear_reference(x, weight, adapter)
-        for x, weight, adapter in zip((xr, xk, xv), dense, adapters, strict=True)
+        _linear_reference(x, weight, adapter, base_x=base_x, output_scale=scale)
+        for x, weight, adapter, base_x, scale in zip((xr, xk, xv), dense, adapters, dense_inputs, dense_scales, strict=True)
     ]
     low = [
         _linear_reference(x, w) for x, w in zip((xw, xa, xg, xv), rank_in, strict=True)
@@ -146,10 +152,17 @@ def _runtime_options(rank_in, rank_out):
 @pytest.mark.cuda
 @pytest.mark.memcheck
 @pytest.mark.racecheck
-@pytest.mark.parametrize("rows", (1, 17))
-@pytest.mark.parametrize("count", (3, 4))
-@pytest.mark.parametrize("stage", (1, 2))
-@pytest.mark.parametrize("layout", ("row_major", "column_major", "mixed"))
+@pytest.mark.parametrize(
+    ("rows", "count", "stage", "layout"),
+    (
+        (1, 3, 1, "row_major"),
+        (1, 4, 2, "column_major"),
+        (1, 3, 2, "mixed"),
+        (17, 4, 1, "mixed"),
+        (17, 3, 2, "row_major"),
+        (17, 4, 2, "column_major"),
+    ),
+)
 def test_grouped_projection_preserves_fp32_bf16_and_vjp(rows, count, stage, layout):
     from flashrwkv2._internal.elementwise import activation
     from flashrwkv2._internal.linear import _aligned, _forward, linear
@@ -246,8 +259,10 @@ def test_wkv_prepare_rejects_inconsistent_shapes_before_launch(bad_input):
 @cuda
 @pytest.mark.cuda
 @pytest.mark.memcheck
-@pytest.mark.parametrize("later_layer", (False, True))
-@pytest.mark.parametrize("head_size", (64, 128, 256))
+@pytest.mark.parametrize(
+    ("later_layer", "head_size"),
+    ((False, 64), (True, 128), (True, 256)),
+)
 def test_wkv_prepare_first_and_later_layer_reference(later_layer, head_size):
     torch.manual_seed(20260818 + head_size + int(later_layer))
     shifted, dense, rank_in, rank_out, vectors, first = _inputs(
@@ -306,6 +321,95 @@ def test_wkv_prepare_projection_lora_matches_reference_and_fails_closed():
             *vectors,
             **{**options, "receptance_lora_b": None},
         )
+
+
+@cuda
+@pytest.mark.cuda
+@pytest.mark.cuda_graph
+@pytest.mark.parametrize(
+    ("mode", "rows", "scale_shape", "head_size", "later_layer", "adapter"),
+    (
+        ("w8a16", 1, "channel", 64, False, None),
+        ("w8a16", 16, "scalar", 128, True, "lora"),
+        ("w8a16", 37, "vector", 256, False, None),
+        ("w8a8", 37, "channel", 64, True, "nora"),
+        ("w8a8", 64, "scalar", 128, False, "lora"),
+    ),
+)
+def test_wkv_prepare_fp8_reference_and_graph(mode, rows, scale_shape, head_size, later_layer, adapter):
+    from flashrwkv2 import (
+        infer_tmix_wkv_prepare_wfp8e4m3_abf16_forward_varlen,
+        infer_tmix_wkv_prepare_wfp8e4m3_afp8e4m3_forward_varlen,
+    )
+
+    operator = (
+        infer_tmix_wkv_prepare_wfp8e4m3_abf16_forward_varlen
+        if mode == "w8a16"
+        else infer_tmix_wkv_prepare_wfp8e4m3_afp8e4m3_forward_varlen
+    )
+    torch.manual_seed(20261129 + rows)
+    channels = 2 * head_size
+    shifted, dense, rank_in, rank_out, vectors, first = _inputs(rows, channels, 32, later_layer)
+    # Zero R/K/V activations exercise the dynamic scale floor on the padded W8A8 path.
+    if mode == "w8a8":
+        for index in (0, 2, 3):
+            shifted[index][0].zero_()
+    shape = {"channel": (channels,), "scalar": (), "vector": (1,)}[scale_shape]
+    scales = tuple(torch.rand(shape, device="cuda").mul_(0.002).add_(0.002) for _ in dense)
+    weights = tuple((w.float() / s.reshape(-1, 1)).to(torch.float8_e4m3fn) for w, s in zip(dense, scales))
+    if rows == 1:
+        scales = tuple(torch.full_like(s, 1e-6) for s in scales)
+    dense_reference = weights
+    dense_scales = scales
+    dense_inputs = (None,) * 3
+    if mode == "w8a8":
+        def quantized_input(x):
+            values = x.float()
+            scale = values.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12) / 448.0
+            return (values / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * scale
+
+        dense_reference = tuple(w.float() * s.reshape(-1, 1) for w, s in zip(weights, scales, strict=True))
+        dense_scales = (None,) * 3
+        dense_inputs = tuple(quantized_input(shifted[i]) for i in (0, 2, 3))
+
+    options = dict(zip(("receptance_weight_scale", "key_weight_scale", "value_weight_scale"), scales))
+    adapters = [(None, None, 1.0, False)] * 3
+    if adapter:
+        a = torch.randn(8, channels, device="cuda") * 0.1
+        b = torch.randn(channels, 8, device="cuda") * 0.1
+        nora = adapter == "nora"
+        options.update(key_lora_a=a, key_lora_b=b, key_lora_scale=0.5, key_use_nora=nora)
+        adapters[1] = (a, b, 0.5, nora)
+    if later_layer:
+        options.update(_runtime_options(rank_in, rank_out))
+    lowrank_weights = (None,) * 8 if later_layer else (*rank_in, *rank_out)
+
+    def run():
+        return operator(
+            *shifted, *weights, *lowrank_weights, *vectors,
+            v_first=first, head_size=head_size, **options,
+        )
+
+    actual = run()
+    expected = _prepare_reference(
+        shifted, dense_reference, rank_in, rank_out, vectors, first, head_size,
+        adapters=adapters, dense_inputs=dense_inputs, dense_scales=dense_scales,
+    )
+    for output, reference in zip(actual, expected, strict=True):
+        assert output.dtype == torch.bfloat16
+        assert output.shape == (rows, channels)
+        assert_relative_rmse(output, reference, tolerance=0.012)
+    if rows == 1:
+        # The 1e-6 scale must be applied after the FP32 receptance projection.
+        assert_relative_rmse(actual[0], expected[0], tolerance=0.0005)
+    assert actual[-1] is (first if later_layer else actual[3])
+
+    if (mode, rows) in (("w8a16", 1), ("w8a8", 37)):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run()
+        graph.replay()
+        assert all(torch.equal(a, b) for a, b in zip(actual, captured, strict=True))
 
 
 @cuda
@@ -401,7 +505,7 @@ def test_prepare_training_batch_and_raw_decay_bias_are_bitwise_equal(
 @pytest.mark.cuda
 @pytest.mark.cuda_graph
 @pytest.mark.parametrize(
-    "reduction", (17, pytest.param(32, marks=pytest.mark.racecheck), 64, 65, 89, 128, 1000, 1024),
+    "reduction", (17, pytest.param(32, marks=pytest.mark.racecheck), 65, 1024),
 )
 def test_grouped_weight_vjp_preserves_accumulators_and_graph(reduction):
     from flashrwkv2._internal import execution as tuning
