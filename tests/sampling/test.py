@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import shutil
 import subprocess
@@ -12,7 +13,7 @@ from utils import TorchOperationRecorder
 
 import flashrwkv2
 from flashrwkv2 import (
-    infer_sampling_six_parameter_forward_varlen,
+    infer_sampling_forward_varlen,
     setup_sampling_states,
 )
 
@@ -24,6 +25,25 @@ pytestmark = [
 
 def _slots(values: list[int]) -> torch.Tensor:
     return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+
+def _fractional_probabilities(
+    logits: torch.Tensor, top_k: int, top_p: float
+) -> torch.Tensor:
+    probabilities = logits.double().softmax(dim=0)
+    filtered = torch.zeros_like(probabilities)
+    remaining_k = probabilities.numel() if top_k <= 0 else top_k
+    remaining_p = top_p
+    for value in probabilities.unique().sort(descending=True).values:
+        equal = probabilities == value
+        count = int(equal.sum())
+        fraction = min(1.0, remaining_k / count, remaining_p / (float(value) * count))
+        if fraction <= 0.0:
+            break
+        filtered[equal] = value * fraction
+        remaining_k -= count * fraction
+        remaining_p -= float(value) * count * fraction
+    return filtered / filtered.sum()
 
 
 def test_reproducible_state_pool() -> None:
@@ -38,7 +58,7 @@ def test_reproducible_state_pool() -> None:
 @pytest.mark.memcheck
 @pytest.mark.racecheck
 @pytest.mark.parametrize("batch,vocab", [(1, 8), (3, 8), (1, 65536)])
-def test_zero_temperature_is_deterministic_greedy(batch, vocab) -> None:
+def test_zero_temperature_is_deterministic_greedy(batch: int, vocab: int) -> None:
     logits = torch.full((batch, vocab), -8.0, device="cuda")
     # Exact ties select the first index; close maxima must never be sampled.
     logits[:, 2] = 3.016162157058716
@@ -47,11 +67,16 @@ def test_zero_temperature_is_deterministic_greedy(batch, vocab) -> None:
     slots = torch.arange(batch, 0, -1, device="cuda", dtype=torch.int32)
     states = setup_sampling_states(20261022, batch + 2)
     penalties = torch.zeros(batch + 2, vocab, device="cuda")
-    controls = {"temperature": 0.0, "top_k": -1}
-    controls.update(presence_penalty=0.25, frequency_penalty=0.5, penalty_decay=0.5)
+    controls = {
+        "temperature": 0.0,
+        "top_k": -1,
+        "presence_penalty": 0.25,
+        "frequency_penalty": 0.5,
+        "penalty_decay": 0.5,
+    }
 
-    def sample():
-        return infer_sampling_six_parameter_forward_varlen(
+    def sample() -> torch.Tensor:
+        return infer_sampling_forward_varlen(
             logits, penalties, states, slots, **controls
         )
 
@@ -88,12 +113,17 @@ def test_zero_temperature_live_controls_and_inactive_rows() -> None:
     states = setup_sampling_states(47, 6)
     penalties = torch.zeros(6, 4, device="cuda")
 
-    def sample():
-        return infer_sampling_six_parameter_forward_varlen(
-            logits, penalties, states, slots,
-            temperature=temperatures, top_k=1,
+    def sample() -> torch.Tensor:
+        return infer_sampling_forward_varlen(
+            logits,
+            penalties,
+            states,
+            slots,
+            temperature=temperatures,
+            top_k=1,
             frequency_penalty=0.25,
-            sample_capacity=3, num_active_samples=active,
+            sample_capacity=3,
+            num_active_samples=active,
         )
 
     sample()
@@ -120,7 +150,7 @@ def test_zero_temperature_live_controls_and_inactive_rows() -> None:
                 assert torch.count_nonzero(penalties[slot]).item() == 0
 
 
-def test_six_parameter_penalty_semantics_and_slot_isolation() -> None:
+def test_sampling_penalty_semantics_and_slot_isolation() -> None:
     logits = torch.tensor(
         [
             [0.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -132,7 +162,7 @@ def test_six_parameter_penalty_semantics_and_slot_isolation() -> None:
     states = setup_sampling_states(19, 4)
     penalties = torch.zeros(4, 8, dtype=torch.float32, device="cuda")
     slots = _slots([3, 1])
-    first = infer_sampling_six_parameter_forward_varlen(
+    first = infer_sampling_forward_varlen(
         logits,
         penalties,
         states,
@@ -142,13 +172,12 @@ def test_six_parameter_penalty_semantics_and_slot_isolation() -> None:
         penalty_decay=0.5,
         top_k=1,
     )
-    assert torch.equal(first, torch.tensor([1, 5], dtype=torch.int32, device="cuda"))
+    assert torch.equal(first, _slots([1, 5]))
     assert penalties[3, 1].item() == pytest.approx(0.5)
     assert penalties[1, 5].item() == pytest.approx(0.5)
-    assert torch.count_nonzero(penalties[0]).item() == 0
-    assert torch.count_nonzero(penalties[2]).item() == 0
+    assert torch.count_nonzero(penalties[[0, 2]]).item() == 0
 
-    second = infer_sampling_six_parameter_forward_varlen(
+    second = infer_sampling_forward_varlen(
         logits,
         penalties,
         states,
@@ -170,189 +199,35 @@ def test_presence_marker_survives_cancelled_penalties() -> None:
     penalties = torch.zeros_like(logits)
     states = setup_sampling_states(29, 1)
     slots = _slots([0])
-    first = infer_sampling_six_parameter_forward_varlen(
-        logits,
-        penalties,
-        states,
-        slots,
-        presence_penalty=0.3,
-        frequency_penalty=-0.3,
-        top_k=1,
-    )
+    controls = {"presence_penalty": 0.3, "frequency_penalty": -0.3, "top_k": 1}
+    first = infer_sampling_forward_varlen(logits, penalties, states, slots, **controls)
     assert first.item() == 1
-    assert penalties[0, 1].item() == 0.0
-    assert torch.signbit(penalties[0, 1]).item()
-    second = infer_sampling_six_parameter_forward_varlen(
-        logits,
-        penalties,
-        states,
-        slots,
-        presence_penalty=0.3,
-        frequency_penalty=-0.3,
-        top_k=1,
-    )
+    assert penalties[0, 1].item() == 0.0 and torch.signbit(penalties[0, 1]).item()
+    second = infer_sampling_forward_varlen(logits, penalties, states, slots, **controls)
     assert second.item() == 1
     assert penalties[0, 1].item() == pytest.approx(-0.3)
 
 
-@pytest.mark.cuda_graph
-def test_sampling_cuda_graph_dynamic_active_rows_are_side_effect_free() -> None:
-    capacity, vocab_size, num_slots = 4, 8, 5
-    logits = torch.tensor(
-        [
-            [0.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 0.0, 0.0],
-            [0.0, 0.0, 7.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        ],
-        device="cuda",
-        dtype=torch.float32,
-    )
-    slots = _slots([3, 1, 99, 99])
-    active = torch.tensor([2], device="cuda", dtype=torch.int32)
-    states = setup_sampling_states(101, num_slots)
-    penalties = torch.zeros(num_slots, vocab_size, device="cuda", dtype=torch.float32)
-
-    # Warm the exact scalar six-parameter family before capture.
-    warm_states = setup_sampling_states(101, capacity)
-    infer_sampling_six_parameter_forward_varlen(
-        logits,
-        torch.zeros(capacity, vocab_size, device="cuda"),
-        warm_states,
-        torch.arange(capacity, device="cuda", dtype=torch.int32),
-        presence_penalty=0.2,
-        frequency_penalty=0.3,
-        penalty_decay=0.5,
-        top_k=1,
-    )
-    torch.cuda.synchronize()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        output = infer_sampling_six_parameter_forward_varlen(
-            logits,
-            penalties,
-            states,
-            slots,
-            presence_penalty=0.2,
-            frequency_penalty=0.3,
-            penalty_decay=0.5,
-            top_k=1,
-            sample_capacity=capacity,
-            num_active_samples=active,
-        )
-
-    initial_states = setup_sampling_states(101, num_slots)
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(
-        output,
-        torch.tensor([1, 5, -1, -1], device="cuda", dtype=torch.int32),
-    )
-    assert not torch.equal(states[3], initial_states[3])
-    assert not torch.equal(states[1], initial_states[1])
-    assert torch.equal(states[0], initial_states[0])
-    assert torch.equal(states[2], initial_states[2])
-    assert torch.equal(states[4], initial_states[4])
-    assert penalties[3, 1].item() == pytest.approx(0.5)
-    assert penalties[1, 5].item() == pytest.approx(0.5)
-    assert torch.count_nonzero(penalties[[0, 2, 4]]).item() == 0
-
-    slots.copy_(_slots([2, 99, 99, 99]))
-    active.fill_(1)
-    before_states = states.clone()
-    before_penalties = penalties.clone()
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(
-        output,
-        torch.tensor([1, -1, -1, -1], device="cuda", dtype=torch.int32),
-    )
-    assert not torch.equal(states[2], before_states[2])
-    assert torch.equal(states[[0, 1, 3, 4]], before_states[[0, 1, 3, 4]])
-    assert penalties[2, 1].item() == pytest.approx(0.5)
-    assert torch.equal(penalties[[0, 1, 3, 4]], before_penalties[[0, 1, 3, 4]])
-
-    active.zero_()
-    slots.fill_(99)
-    before_states = states.clone()
-    before_penalties = penalties.clone()
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(
-        output,
-        torch.full((capacity,), -1, device="cuda", dtype=torch.int32),
-    )
-    assert torch.equal(states, before_states)
-    assert torch.equal(penalties, before_penalties)
-
-    invalid_cases = (
-        ([1, 1, 99, 99], 2),
-        ([8, 1, 99, 99], 2),
-        ([1, 2, 3, 4], 5),
-    )
-    for slot_values, active_count in invalid_cases:
-        slots.copy_(_slots(slot_values))
-        active.fill_(active_count)
-        before_states = states.clone()
-        before_penalties = penalties.clone()
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(
-            output,
-            torch.full((capacity,), -1, device="cuda", dtype=torch.int32),
-        )
-        assert torch.equal(states, before_states)
-        assert torch.equal(penalties, before_penalties)
-
-
 def test_rejects_invalid_inputs_before_launch() -> None:
+    logits = torch.zeros(2, 8, device="cuda")
     states = setup_sampling_states(1, 2)
     penalties = torch.zeros(2, 8, device="cuda")
     slots = _slots([0, 1])
-    with pytest.raises(ValueError, match="CUDA float32"):
-        infer_sampling_six_parameter_forward_varlen(
-            torch.zeros(2, 8), penalties, states, slots
-        )
-    with pytest.raises(ValueError, match="divisible by 4"):
-        infer_sampling_six_parameter_forward_varlen(
-            torch.zeros(2, 10, device="cuda"), penalties, states, slots
-        )
-    with pytest.raises(ValueError, match="shape"):
-        infer_sampling_six_parameter_forward_varlen(
-            torch.zeros(2, 8, device="cuda"), penalties, states, _slots([0])
-        )
-    with pytest.raises(ValueError, match="dtype"):
-        infer_sampling_six_parameter_forward_varlen(
-            torch.zeros(2, 8, device="cuda"),
-            penalties,
-            states,
-            slots,
-            top_k=torch.ones(2, dtype=torch.int64, device="cuda"),
-        )
-    with pytest.raises(ValueError, match="must be on"):
-        infer_sampling_six_parameter_forward_varlen(
-            torch.zeros(2, 8, device="cuda"),
-            penalties,
-            states,
-            slots,
-            top_p=torch.ones(2),
-        )
-    with pytest.raises(ValueError, match="shape"):
-        infer_sampling_six_parameter_forward_varlen(
-            torch.zeros(2, 8, device="cuda"),
-            penalties,
-            states,
-            slots,
-            temperature=torch.ones(3, device="cuda"),
-        )
-    with pytest.raises(ValueError, match="penalties"):
-        infer_sampling_six_parameter_forward_varlen(
-            torch.zeros(2, 8, device="cuda"),
-            torch.zeros(2, 4, device="cuda"),
-            states,
-            slots,
-        )
+    cases = (
+        (ValueError, "CUDA float32", (torch.zeros(2, 8), penalties, states, slots), {}),
+        (ValueError, "divisible by 4", (torch.zeros(2, 10, device="cuda"), penalties, states, slots), {}),
+        (ValueError, "shape", (logits, penalties, states, _slots([0])), {}),
+        (ValueError, "penalties", (logits, torch.zeros(2, 4, device="cuda"), states, slots), {}),
+        (ValueError, "dtype", (logits, penalties, states, slots), {"top_k": torch.ones(2, dtype=torch.int64, device="cuda")}),
+        (ValueError, "must be on", (logits, penalties, states, slots), {"top_p": torch.ones(2)}),
+        (ValueError, "shape", (logits, penalties, states, slots), {"temperature": torch.ones(3, device="cuda")}),
+        (ValueError, "min_p must have dtype", (logits, penalties, states, slots), {"min_p": slots}),
+        (TypeError, "return_processed_logprobs must be a bool", (logits, penalties, states, slots), {"return_processed_logprobs": 1}),
+        (RuntimeError, "min_p must be finite", (logits, penalties, states, slots), {"min_p": math.nan}),
+    )
+    for exc_type, match, args, kwargs in cases:
+        with pytest.raises(exc_type, match=match):
+            infer_sampling_forward_varlen(*args, **kwargs)
 
 
 @pytest.mark.resource
@@ -368,13 +243,10 @@ def test_sampling_resource_usage() -> None:
         check=True,
         capture_output=True,
         text=True,
+        timeout=30,
     ).stdout
     blocks = re.findall(r"Function ([^:]+):\n((?:  .+\n)+)", output)
-    hot = {
-        name: body
-        for name, body in blocks
-        if "sampling_kernel" in name
-    }
+    hot = {name: body for name, body in blocks if "sampling_kernel" in name}
     assert len(hot) == 1, sorted(hot)
     for name, body in hot.items():
         fields = {
@@ -386,41 +258,19 @@ def test_sampling_resource_usage() -> None:
         assert fields["LOCAL"] == 0, (name, fields)
 
 
-def _fractional_probabilities(
-    logits: torch.Tensor, top_k: int, top_p: float
-) -> torch.Tensor:
-    probabilities = logits.double().softmax(dim=0)
-    filtered = torch.zeros_like(probabilities)
-    remaining_k = probabilities.numel() if top_k <= 0 else top_k
-    remaining_p = top_p
-    for value in probabilities.unique().sort(descending=True).values:
-        equal = probabilities == value
-        count = int(equal.sum())
-        fraction = min(1.0, remaining_k / count, remaining_p / (float(value) * count))
-        if fraction <= 0.0:
-            break
-        filtered[equal] = value * fraction
-        remaining_k -= count * fraction
-        remaining_p -= float(value) * count * fraction
-    return filtered / filtered.sum()
-
-
 def test_single_request_launches_only_the_sampling_kernel() -> None:
-    vocab_size = 8
-    logits = torch.full((1, vocab_size), -80.0, device="cuda")
+    logits = torch.full((1, 8), -80.0, device="cuda")
     logits[0, 1] = 8.0
     states = setup_sampling_states(31, 8192)
-    slots = _slots([8191])
-    penalties = torch.zeros(8192, vocab_size, device="cuda")
-    controls = {"top_k": 1}
+    penalties = torch.zeros(8192, 8, device="cuda")
     with torch.profiler.profile(
         activities=[
             torch.profiler.ProfilerActivity.CPU,
             torch.profiler.ProfilerActivity.CUDA,
         ]
     ) as profile:
-        output = infer_sampling_six_parameter_forward_varlen(
-            logits, penalties, states, slots, **controls
+        output = infer_sampling_forward_varlen(
+            logits, penalties, states, _slots([8191]), top_k=1
         )
         torch.cuda.synchronize()
     assert output.item() == 1
@@ -429,23 +279,13 @@ def test_single_request_launches_only_the_sampling_kernel() -> None:
         for event in profile.events()
         if event.device_type == torch.autograd.DeviceType.CUDA
     ]
-    assert not any("validate_sampling_metadata_kernel" in name for name in kernels), (
-        kernels
-    )
-    assert (
-        sum(
-            "sampling_kernel" in name
-            for name in kernels
-        )
-        == 1
-    ), kernels
+    assert not any("validate_sampling_metadata_kernel" in name for name in kernels), kernels
+    assert sum("sampling_kernel" in name for name in kernels) == 1, kernels
 
 
 @pytest.mark.memcheck
 @pytest.mark.racecheck
-@pytest.mark.parametrize(
-    "vector_mask", (1, 2, 4, 8, 16, 32, 21, 42),
-)
+@pytest.mark.parametrize("vector_mask", (42, 85))
 def test_mixed_controls_match_vectors_without_materializing_scalars(
     vector_mask: int,
 ) -> None:
@@ -457,16 +297,20 @@ def test_mixed_controls_match_vectors_without_materializing_scalars(
     vector_states = states.clone()
     penalties = torch.randn(num_slots, vocab_size, device="cuda").mul_(0.1)
     vector_penalties = penalties.clone()
-    values = {"temperature": 0.8, "top_k": 9, "top_p": 0.7}
     values = {
         "presence_penalty": 0.2,
         "frequency_penalty": 0.3,
         "penalty_decay": 0.9,
-        **values,
+        "temperature": 0.8,
+        "top_k": 9,
+        "top_p": 0.7,
+        "min_p": 0.1,
     }
     vectors = {
         name: torch.full(
-            (batch_size,), value, device="cuda",
+            (batch_size,),
+            value,
+            device="cuda",
             dtype=torch.int32 if name == "top_k" else torch.float32,
         )
         for name, value in values.items()
@@ -475,17 +319,17 @@ def test_mixed_controls_match_vectors_without_materializing_scalars(
         name: vectors[name] if vector_mask & (1 << index) else value
         for index, (name, value) in enumerate(values.items())
     }
-    expected = infer_sampling_six_parameter_forward_varlen(
+    expected = infer_sampling_forward_varlen(
         logits, vector_penalties, vector_states, slots, **vectors
     )
     with TorchOperationRecorder() as recorder:
-        actual = infer_sampling_six_parameter_forward_varlen(
+        actual = infer_sampling_forward_varlen(
             logits, penalties, states, slots, **controls
         )
         torch.cuda.synchronize()
     assert torch.equal(actual, expected)
     assert torch.equal(states, vector_states)
-    assert torch.equal(penalties, vector_penalties)
+    assert torch.equal(penalties.view(torch.int32), vector_penalties.view(torch.int32))
     assert "aten::full" not in recorder.operations
 
 
@@ -493,56 +337,61 @@ def test_mixed_controls_match_vectors_without_materializing_scalars(
 @pytest.mark.memcheck
 @pytest.mark.racecheck
 def test_mixed_controls_graph_replay_reads_live_vectors() -> None:
-    logits = torch.tensor([[0.0, 2.0, 4.0, 6.0]], device="cuda")
+    logits = torch.tensor([[0.0, -1.0, -2.0, -3.0]], device="cuda")
     slots = _slots([3])
     states = setup_sampling_states(59, 4)
     penalties = torch.zeros(4, 4, device="cuda")
-    top_k = _slots([1])
-    temperature = torch.ones(1, device="cuda")
-    controls = {"temperature": temperature, "top_k": top_k, "top_p": 1.0}
-    controls.update(presence_penalty=0.1, frequency_penalty=0.2, penalty_decay=0.9)
+    top_k = _slots([-1])
+    min_p = torch.zeros(1, device="cuda")
 
-    def sample():
-        return infer_sampling_six_parameter_forward_varlen(
-            logits, penalties, states, slots, **controls
+    def sample() -> tuple[torch.Tensor, torch.Tensor]:
+        return infer_sampling_forward_varlen(
+            logits,
+            penalties,
+            states,
+            slots,
+            temperature=0.5,
+            top_k=top_k,
+            min_p=min_p,
+            return_processed_logprobs=True,
         )
 
     sample()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        output = sample()
-    for value in (0, 2, 1):
-        logits.fill_(-8.0)
-        logits[0, value] = 8.0
-        temperature.fill_(0.7 + 0.1 * value)
-        top_k.fill_(1)
+        sampled, processed = sample()
+    for cutoff, k, kept in ((1.0, -1, 1), (0.1, -1, 2), (0.0, 3, 3), (math.nan, -1, 4)):
+        min_p.fill_(cutoff)
+        top_k.fill_(k)
         graph.replay()
-        assert output.item() == value
+        expected = (logits[0, :kept] / 0.5).log_softmax(dim=-1)
+        torch.testing.assert_close(processed[0, :kept], expected)
+        assert torch.isneginf(processed[0, kept:]).all()
+        assert 0 <= sampled.item() < kept
 
 
 @pytest.mark.cuda_graph
 @pytest.mark.memcheck
 @pytest.mark.racecheck
-def test_single_request_dynamic_activity_preserves_rng_and_penalties(
-) -> None:
+def test_single_request_dynamic_activity_preserves_rng_and_penalties() -> None:
     logits = torch.tensor([[0.0, 8.0, 0.0, 0.0]], device="cuda")
     states = setup_sampling_states(41, 16)
     initial = states.clone()
     penalties = torch.zeros(16, 4, device="cuda")
     slots, active = _slots([15]), _slots([1])
-    controls = {"top_k": 1}
 
-    def call() -> torch.Tensor:
-        return infer_sampling_six_parameter_forward_varlen(
+    def call() -> tuple[torch.Tensor, torch.Tensor]:
+        return infer_sampling_forward_varlen(
             logits,
             penalties,
             states,
             slots,
             presence_penalty=0.5,
             frequency_penalty=0.25,
+            top_k=1,
             sample_capacity=1,
             num_active_samples=active,
-            **controls,
+            return_processed_logprobs=True,
         )
 
     call()
@@ -550,7 +399,7 @@ def test_single_request_dynamic_activity_preserves_rng_and_penalties(
     penalties.zero_()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        output = call()
+        output, processed = call()
     graph.replay()
     torch.cuda.synchronize()
     assert output.item() == 1
@@ -564,6 +413,7 @@ def test_single_request_dynamic_activity_preserves_rng_and_penalties(
         graph.replay()
         torch.cuda.synchronize()
         assert output.item() == -1
+        assert torch.isneginf(processed).all()
         assert torch.equal(states, before_states)
         assert torch.equal(penalties, before_penalties)
 
@@ -588,12 +438,10 @@ def test_sampling_hash_collisions_and_invalid_batches_preserve_state() -> None:
     ] = 8.0
     states = setup_sampling_states(37, pool_size)
     penalties = torch.zeros(pool_size, vocab_size, device="cuda")
-    infer_sampling_six_parameter_forward_varlen(
-        logits, penalties, states, slots, top_k=1
-    )
+    infer_sampling_forward_varlen(logits, penalties, states, slots, top_k=1)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        output = infer_sampling_six_parameter_forward_varlen(
+        output, processed = infer_sampling_forward_varlen(
             logits,
             penalties,
             states,
@@ -602,6 +450,7 @@ def test_sampling_hash_collisions_and_invalid_batches_preserve_state() -> None:
             frequency_penalty=0.25,
             sample_capacity=capacity,
             num_active_samples=active,
+            return_processed_logprobs=True,
         )
     graph.replay()
     torch.cuda.synchronize()
@@ -612,34 +461,42 @@ def test_sampling_hash_collisions_and_invalid_batches_preserve_state() -> None:
     )
 
     first, second, third, fourth = colliding_slots
-    cases = [
+    invalid_cases = (
         ([first, second, third, first], 4),
         ([first, second, pool_size, fourth], 4),
         ([first, second, -1, fourth], 4),
         (colliding_slots, -1),
         (colliding_slots, capacity + 1),
         ([pool_size] * capacity, 0),
-    ]
-    for values, count in cases:
+    )
+    for values, count in invalid_cases:
         slots.copy_(_slots(values))
         active.fill_(count)
         before_states, before_penalties = states.clone(), penalties.clone()
         graph.replay()
         torch.cuda.synchronize()
         assert torch.equal(output, _slots([-1] * capacity))
+        assert torch.isneginf(processed).all()
         assert torch.equal(states, before_states)
         assert torch.equal(penalties, before_penalties)
 
-    # An inactive duplicate tail does not invalidate the active prefix.
-    slots.copy_(_slots([first, second, first, second]))
-    active.fill_(2)
-    before = states.clone()
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(output, _slots([1, 2, -1, -1]))
-    unchanged = torch.ones(pool_size, dtype=torch.bool, device="cuda")
-    unchanged[slots[:2].long()] = False
-    assert torch.equal(states[unchanged], before[unchanged])
+    # Active prefixes of length 1 and 2 ignore invalid or duplicate inactive tails.
+    for count, values, expected_out in (
+        (1, [third, pool_size, pool_size, pool_size], [1, -1, -1, -1]),
+        (2, [first, second, first, second], [1, 2, -1, -1]),
+    ):
+        slots.copy_(_slots(values))
+        active.fill_(count)
+        before_states, before_penalties = states.clone(), penalties.clone()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(output, _slots(expected_out))
+        assert (processed[:count].gather(1, output[:count, None].long()) == 0).all()
+        assert torch.isneginf(processed[count:]).all()
+        unchanged = torch.ones(pool_size, dtype=torch.bool, device="cuda")
+        unchanged[slots[:count].long()] = False
+        assert torch.equal(states[unchanged], before_states[unchanged])
+        assert torch.equal(penalties[unchanged], before_penalties[unchanged])
 
 
 @pytest.mark.parametrize(
@@ -662,11 +519,129 @@ def test_fractional_filter_distribution(
     logits = row.cuda().expand(batch_size, -1).contiguous()
     slots = torch.arange(batch_size - 1, -1, -1, dtype=torch.int32, device="cuda")
     states = setup_sampling_states(31415, batch_size)
-    controls = {"top_k": top_k, "top_p": top_p}
-    samples = infer_sampling_six_parameter_forward_varlen(
-        logits, torch.zeros_like(logits), states, slots, **controls
+    samples, processed = infer_sampling_forward_varlen(
+        logits,
+        torch.zeros_like(logits),
+        states,
+        slots,
+        top_k=top_k,
+        top_p=top_p,
+        return_processed_logprobs=True,
     )
     observed = torch.bincount(samples.long(), minlength=row.numel()).cpu().double()
     expected = _fractional_probabilities(row, top_k, top_p)
     assert observed[expected == 0].sum() == 0
     assert torch.max(torch.abs(observed / batch_size - expected)) < 0.025
+    torch.testing.assert_close(
+        processed.exp(),
+        expected.to(device="cuda", dtype=torch.float32).expand_as(processed),
+        atol=2e-7,
+        rtol=2e-6,
+    )
+
+
+@pytest.mark.parametrize(
+    "min_p,kept",
+    [(0.0, 4), (-1.0, 4), (0.1, 2), (1.0, 1), (2.0, 1)],
+)
+def test_min_p_uses_temperature_and_renormalizes_before_top_p(
+    min_p: float, kept: int
+) -> None:
+    logits = torch.tensor([[0.0, -1.0, -2.0, -3.0]], device="cuda")
+    states = setup_sampling_states(13, 1)
+    penalties = torch.zeros_like(logits)
+    top_p = 0.95
+    _, processed = infer_sampling_forward_varlen(
+        logits,
+        penalties,
+        states,
+        _slots([0]),
+        temperature=0.5,
+        top_p=top_p,
+        min_p=min_p,
+        return_processed_logprobs=True,
+    )
+    expected = _fractional_probabilities(logits[0, :kept].cpu() / 0.5, -1, top_p)
+    torch.testing.assert_close(processed[0, :kept].exp(), expected.to(processed))
+    assert torch.isneginf(processed[0, kept:]).all()
+
+
+@pytest.mark.parametrize("min_p", [0.0, 1e-100])
+def test_stochastic_underflow_and_masks(min_p: float) -> None:
+    logits = torch.tensor([[0.0, -1000.0, -math.inf, 2.0]], device="cuda")
+    penalties = torch.tensor([[0.0, 0.0, 0.0, math.inf]], device="cuda")
+    sampled, processed = infer_sampling_forward_varlen(
+        logits,
+        penalties,
+        setup_sampling_states(19, 1),
+        _slots([0]),
+        min_p=min_p,
+        return_processed_logprobs=True,
+    )
+    assert sampled.item() == 0
+    expected = torch.tensor(
+        [[0.0, -math.inf if min_p else -1000.0, -math.inf, -math.inf]], device="cuda"
+    )
+    torch.testing.assert_close(processed, expected)
+
+
+@pytest.mark.memcheck
+@pytest.mark.racecheck
+def test_processed_logprobs_preserve_sampling_and_use_pre_update_penalties() -> None:
+    flt_max = torch.finfo(torch.float32).max
+    logits = torch.tensor(
+        [
+            [2.0, 0.0, 2.0, -1.0],
+            [2.0, 1.0, -math.inf, 3.0],
+            [1.0, 0.0, -math.inf, -math.inf],
+            [-math.inf, -flt_max, -math.inf, -math.inf],
+        ],
+        device="cuda",
+    )
+    penalties = torch.tensor(
+        [
+            [math.inf, math.inf, 0.0, 0.0],
+            [1.0, 0.0, 0.0, math.inf],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ],
+        device="cuda",
+    )
+    states = setup_sampling_states(43, 4)
+    slots = _slots([2, 1, 0, 3])
+    controls = {
+        "temperature": torch.tensor([1.0, 0.0, 0.0, 0.0], device="cuda"),
+        "min_p": 1.0,
+        "top_k": _slots([-1, 1, 1, 1]),
+        "frequency_penalty": 0.5,
+        "penalty_decay": 0.5,
+    }
+    other_states, other_penalties = states.clone(), penalties.clone()
+    baseline = infer_sampling_forward_varlen(
+        logits, other_penalties, other_states, slots, **controls
+    )
+    sampled, processed = infer_sampling_forward_varlen(
+        logits,
+        penalties,
+        states,
+        slots,
+        return_processed_logprobs=True,
+        **controls,
+    )
+    assert torch.equal(sampled, baseline)
+    assert torch.equal(states, other_states)
+    assert torch.equal(penalties.view(torch.int32), other_penalties.view(torch.int32))
+    assert sampled[0].item() in (0, 2)
+    assert torch.equal(sampled[1:], _slots([0, 0, 1]))
+    assert processed.shape == logits.shape and processed.dtype == torch.float32
+    assert processed.is_cuda and processed.is_contiguous()
+    expected = torch.tensor(
+        [
+            [-math.log(2), -math.inf, -math.log(2), -math.inf],
+            [-math.log(2), -math.log(2), -math.inf, -math.inf],
+            [-math.log(4)] * 4,
+            [-math.inf, 0.0, -math.inf, -math.inf],
+        ],
+        device="cuda",
+    )
+    torch.testing.assert_close(processed, expected)

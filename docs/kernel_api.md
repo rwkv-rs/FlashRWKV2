@@ -24,7 +24,7 @@ All root-exported operators can be imported directly from `flashrwkv2` (e.g., `f
   - [CMix DeepEmbed and ROSA](#infer_cmix_deepembed_rosa_forward_varlen)
   - [Final PostNorm](#infer_post_norm_output_forward_varlen)
   - [LM Head Linear](#infer_head_linear_all_forward_varlen)
-  - [Six-Parameter Sampling](#setup_sampling_states--infer_sampling_six_parameter_forward_varlen)
+  - [Sampling](#setup_sampling_states--infer_sampling_forward_varlen)
   - [LightMTP DraftLoop](#lightmtp-draftloop)
 - [Training Operators](#training)
   - [TMix TokenShift](#pretrain_tmix_tokenshift_bf16)
@@ -587,12 +587,12 @@ Projects packed BF16 hidden states to FP32 vocabulary logits using the exact tra
 
 ---
 
-### `setup_sampling_states` & `infer_sampling_six_parameter_forward_varlen`
+### `setup_sampling_states` & `infer_sampling_forward_varlen`
 
 ```python
 setup_sampling_states(seed: int, num_slots: int) -> torch.Tensor
 
-infer_sampling_six_parameter_forward_varlen(
+infer_sampling_forward_varlen(
     logits: torch.Tensor,
     penalties: torch.Tensor,
     states: torch.Tensor,
@@ -604,12 +604,14 @@ infer_sampling_six_parameter_forward_varlen(
     temperature: float | torch.Tensor = 1.0,
     top_k: int | torch.Tensor = -1,
     top_p: float | torch.Tensor = 1.0,
+    min_p: float | torch.Tensor = 0.0,
+    return_processed_logprobs: bool = False,
     sample_capacity: int | None = None,
     num_active_samples: torch.Tensor | None = None,
-) -> torch.Tensor
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 ```
 
-Persistent Philox RNG initialization and fused six-parameter sampling with additive per-slot penalties.
+Persistent Philox RNG initialization and fused sampling with additive per-slot penalties.
 
 | Parameter | Shape | Dtype | Notes |
 | --- | --- | --- | --- |
@@ -619,9 +621,20 @@ Persistent Philox RNG initialization and fused six-parameter sampling with addit
 | `slot_indices` | `[B]` | `int32` | Unique in-range slot indices. |
 | `presence_penalty`, `frequency_penalty`, `penalty_decay`, `temperature`, `top_p` | scalar `float` or `[B]` | `float32` | Per-request or broadcast controls. **`frequency_penalty` is an additive increment** (not a multiplicative repetition penalty). |
 | `top_k` | scalar `int` or `[B]` | `int32` | `<= 0` disables top-k filtering. |
+| `min_p` | scalar `float` or `[B]` | `float32` | Clamped to `[0, 1]`. Drops probabilities below `min_p` times the row maximum, then renormalizes before top-k and top-p. |
+| `return_processed_logprobs` | scalar | `bool` | Returns the full processed distribution in natural log space. |
 | `sample_capacity`, `num_active_samples` | `int`, 1-element `[1]` | `int32` | Optional pair for live CUDA Graph capture (`sample_capacity == B`). Must be provided together. |
 
-- **Returns**: Sampled token IDs tensor (`[B]`, CUDA `int32`).
+By default, returns sampled token IDs as CUDA `int32 [B]`. With
+`return_processed_logprobs=True`, returns `(sampled, processed_logprobs)`
+with contiguous CUDA `float32 [B, V]` log-probabilities computed before the
+penalty update. Stochastic rows include temperature and all filters, including
+fractional top-k or top-p boundary mass. At zero temperature, sampling takes
+the lowest-index argmax and the returned distribution is the unscaled,
+penalty-adjusted log-softmax. Caller-masked entries in greedy rows have
+`-inf` log-probability, with a uniform distribution if all entries are masked.
+Inactive rows and batches with invalid metadata return token ID `-1` and
+`-inf` throughout the corresponding log-probability rows.
 
 ---
 

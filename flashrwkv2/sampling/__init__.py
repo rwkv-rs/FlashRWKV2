@@ -9,6 +9,7 @@ import torch
 
 def _extension():
     import flashrwkv2
+
     return flashrwkv2._extension()
 
 
@@ -123,7 +124,7 @@ def setup_sampling_states(seed: int, num_slots: int) -> torch.Tensor:
     return _extension().setup_sampling_states(seed, num_slots)
 
 
-def infer_sampling_six_parameter_forward_varlen(
+def infer_sampling_forward_varlen(
     logits: torch.Tensor,
     penalties: torch.Tensor,
     states: torch.Tensor,
@@ -135,48 +136,48 @@ def infer_sampling_six_parameter_forward_varlen(
     temperature: float | torch.Tensor = 1.0,
     top_k: int | torch.Tensor = -1,
     top_p: float | torch.Tensor = 1.0,
+    min_p: float | torch.Tensor = 0.0,
+    return_processed_logprobs: bool = False,
     sample_capacity: int | None = None,
     num_active_samples: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Sample with six controls and update per-slot additive penalties.
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Sample tokens and update per-slot additive penalties.
 
     ``frequency_penalty`` is the additive increment called
     ``repetition_penalty`` by Rapid-Sampling; it is not a multiplicative
     repetition penalty. ``slot_indices`` must contain unique in-range slots.
+    ``min_p`` discards probabilities below a fraction of the row maximum
+    before top-k and top-p. Requesting processed log-probabilities returns
+    them alongside the sampled tokens, using penalties before the update.
     """
 
+    if not isinstance(return_processed_logprobs, bool):
+        raise TypeError("return_processed_logprobs must be a bool")
     _validate_hot_inputs(logits, states, slot_indices, penalties)
     launch_capacity, active_samples = _validate_activity(
         logits, sample_capacity, num_active_samples
     )
-    values = (
-        presence_penalty,
-        frequency_penalty,
-        penalty_decay,
-        temperature,
-        top_k,
-        top_p,
-    )
-    names = (
-        "presence_penalty",
-        "frequency_penalty",
-        "penalty_decay",
-        "temperature",
-        "top_k",
-        "top_p",
-    )
     batch_size = logits.shape[0]
+    control_specs = (
+        ("presence_penalty", presence_penalty, torch.float32),
+        ("frequency_penalty", frequency_penalty, torch.float32),
+        ("penalty_decay", penalty_decay, torch.float32),
+        ("temperature", temperature, torch.float32),
+        ("top_k", top_k, torch.int32),
+        ("top_p", top_p, torch.float32),
+        ("min_p", min_p, torch.float32),
+    )
     controls = tuple(
         _parameter(
             value,
             name=name,
             batch_size=batch_size,
-            dtype=torch.int32 if name == "top_k" else torch.float32,
+            dtype=dtype,
             device=logits.device,
         )
-        for value, name in zip(values, names, strict=True)
+        for name, value, dtype in control_specs
     )
-    return _extension().sampling_six_parameter_forward_varlen(
+    return _extension().sampling_forward_varlen(
         logits,
         penalties,
         states,
@@ -184,10 +185,11 @@ def infer_sampling_six_parameter_forward_varlen(
         *controls,
         launch_capacity,
         active_samples,
+        return_processed_logprobs,
     )
 
 
 __all__ = [
-    "infer_sampling_six_parameter_forward_varlen",
+    "infer_sampling_forward_varlen",
     "setup_sampling_states",
 ]
