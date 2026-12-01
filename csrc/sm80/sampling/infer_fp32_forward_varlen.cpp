@@ -11,8 +11,8 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <tuple>
 #include <type_traits>
-#include <utility>
 #include <variant>
 
 using FloatSamplingParameter = std::variant<torch::Tensor, double>;
@@ -20,19 +20,14 @@ using IntSamplingParameter = std::variant<torch::Tensor, int64_t>;
 
 int64_t sampling_state_size_cuda();
 torch::Tensor setup_sampling_states_cuda(int64_t seed, int64_t num_slots);
-torch::Tensor sampling_six_parameter_scalar_cuda(
-    torch::Tensor logits, torch::Tensor penalties, torch::Tensor states,
-    torch::Tensor slot_indices, double presence_penalty,
-    double frequency_penalty, double penalty_decay, double temperature,
-    int64_t top_k, double top_p, torch::Tensor num_active_samples);
-torch::Tensor sampling_six_parameter_per_request_cuda(
-    torch::Tensor logits, torch::Tensor penalties, torch::Tensor states,
-    torch::Tensor slot_indices, torch::Tensor presence_penalties,
-    torch::Tensor frequency_penalties, torch::Tensor penalty_decays,
-    torch::Tensor temperatures, torch::Tensor top_ks, torch::Tensor top_ps,
-    double presence_penalty, double frequency_penalty, double penalty_decay,
-    double temperature, int64_t top_k, double top_p,
-    torch::Tensor num_active_samples);
+std::tuple<torch::Tensor, torch::Tensor> sampling_forward_varlen_cuda(
+    const torch::Tensor& logits, const torch::Tensor& penalties,
+    const torch::Tensor& states, const torch::Tensor& slot_indices,
+    const FloatSamplingParameter& presence_penalty,
+    const FloatSamplingParameter& frequency_penalty, const FloatSamplingParameter& penalty_decay,
+    const FloatSamplingParameter& temperature, const IntSamplingParameter& top_k,
+    const FloatSamplingParameter& top_p, const FloatSamplingParameter& min_p,
+    const torch::Tensor& num_active_samples, bool return_processed_logprobs);
 
 namespace {
 
@@ -107,19 +102,14 @@ void check_finite(double value, const char* name) {
 }
 
 template <typename Scalar>
-std::pair<torch::Tensor, Scalar> sampling_parameter(
-    const torch::Tensor& logits,
-    const std::variant<torch::Tensor, Scalar>& parameter,
-    const char* name, torch::ScalarType dtype) {
+void check_sampling_parameter(const torch::Tensor& logits,
+                              const std::variant<torch::Tensor, Scalar>& parameter,
+                              const char* name, torch::ScalarType dtype) {
   if (const auto* vector = std::get_if<torch::Tensor>(&parameter)) {
     check_parameter(logits, *vector, name, dtype);
-    return {*vector, Scalar{}};
+  } else if constexpr (std::is_same_v<Scalar, double>) {
+    check_finite(std::get<Scalar>(parameter), name);
   }
-  const auto value = std::get<Scalar>(parameter);
-  if constexpr (std::is_same_v<Scalar, double>) {
-    check_finite(value, name);
-  }
-  return {torch::Tensor(), value};
 }
 
 torch::Tensor check_sampling_activity(
@@ -154,76 +144,42 @@ torch::Tensor setup_sampling_states(int64_t seed, int64_t num_slots) {
   return setup_sampling_states_cuda(seed, num_slots);
 }
 
-torch::Tensor sampling_six_parameter_scalar(
+py::object sampling_forward_varlen(
     torch::Tensor logits, torch::Tensor penalties, torch::Tensor states,
-    torch::Tensor slot_indices, double presence_penalty,
-    double frequency_penalty, double penalty_decay, double temperature,
-    int64_t top_k, double top_p, int64_t sample_capacity,
-    std::optional<torch::Tensor> num_active_samples) {
+    torch::Tensor slot_indices, const FloatSamplingParameter& presence_penalty,
+    const FloatSamplingParameter& frequency_penalty, const FloatSamplingParameter& penalty_decay,
+    const FloatSamplingParameter& temperature, const IntSamplingParameter& top_k,
+    const FloatSamplingParameter& top_p, const FloatSamplingParameter& min_p,
+    int64_t sample_capacity, std::optional<torch::Tensor> num_active_samples,
+    bool return_processed_logprobs) {
   check_logits(logits);
   check_state_and_slots(logits, states, slot_indices);
   check_penalties(logits, penalties, states);
-  check_finite(presence_penalty, "presence_penalty");
-  check_finite(frequency_penalty, "frequency_penalty");
-  check_finite(penalty_decay, "penalty_decay");
-  check_finite(temperature, "temperature");
-  check_finite(top_p, "top_p");
-  auto active = check_sampling_activity(
-      logits, sample_capacity, num_active_samples);
+  check_sampling_parameter(logits, presence_penalty, "presence_penalty", torch::kFloat32);
+  check_sampling_parameter(logits, frequency_penalty, "frequency_penalty", torch::kFloat32);
+  check_sampling_parameter(logits, penalty_decay, "penalty_decay", torch::kFloat32);
+  check_sampling_parameter(logits, temperature, "temperature", torch::kFloat32);
+  check_sampling_parameter(logits, top_k, "top_k", torch::kInt32);
+  check_sampling_parameter(logits, top_p, "top_p", torch::kFloat32);
+  check_sampling_parameter(logits, min_p, "min_p", torch::kFloat32);
+  auto active = check_sampling_activity(logits, sample_capacity, num_active_samples);
   const c10::cuda::CUDAGuard device_guard(logits.device());
-  return sampling_six_parameter_scalar_cuda(
-      logits, penalties, states, slot_indices, presence_penalty,
-      frequency_penalty, penalty_decay, temperature, top_k, top_p, active);
-}
-
-torch::Tensor sampling_six_parameter_per_request(
-    torch::Tensor logits, torch::Tensor penalties, torch::Tensor states,
-    torch::Tensor slot_indices, FloatSamplingParameter presence_penalties,
-    FloatSamplingParameter frequency_penalties, FloatSamplingParameter penalty_decays,
-    FloatSamplingParameter temperatures, IntSamplingParameter top_ks,
-    FloatSamplingParameter top_ps, int64_t sample_capacity,
-    std::optional<torch::Tensor> num_active_samples) {
-  check_logits(logits);
-  check_state_and_slots(logits, states, slot_indices);
-  check_penalties(logits, penalties, states);
-  auto [presence_vector, presence] = sampling_parameter(
-      logits, presence_penalties, "presence_penalties", torch::kFloat32);
-  auto [frequency_vector, frequency] = sampling_parameter(
-      logits, frequency_penalties, "frequency_penalties", torch::kFloat32);
-  auto [decay_vector, decay] = sampling_parameter(
-      logits, penalty_decays, "penalty_decays", torch::kFloat32);
-  auto [temperature_vector, temperature] = sampling_parameter(
-      logits, temperatures, "temperatures", torch::kFloat32);
-  auto [top_k_vector, top_k] = sampling_parameter(
-      logits, top_ks, "top_ks", torch::kInt32);
-  auto [top_p_vector, top_p] = sampling_parameter(
-      logits, top_ps, "top_ps", torch::kFloat32);
-  auto active = check_sampling_activity(
-      logits, sample_capacity, num_active_samples);
-  const c10::cuda::CUDAGuard device_guard(logits.device());
-  return sampling_six_parameter_per_request_cuda(
-      logits, penalties, states, slot_indices, presence_vector,
-      frequency_vector, decay_vector, temperature_vector, top_k_vector, top_p_vector,
-      presence, frequency, decay, temperature, top_k, top_p, active);
+  auto [sampled, processed] = sampling_forward_varlen_cuda(
+      logits, penalties, states, slot_indices, presence_penalty, frequency_penalty,
+      penalty_decay, temperature, top_k, top_p, min_p, active, return_processed_logprobs);
+  if (return_processed_logprobs) return py::make_tuple(sampled, processed);
+  return py::cast(sampled);
 }
 
 void register_sampling_bindings(py::module_& module) {
   module.def("setup_sampling_states", &setup_sampling_states, py::arg("seed"),
              py::arg("num_slots"));
-  module.def("sampling_six_parameter_forward_varlen",
-             &sampling_six_parameter_scalar, py::arg("logits"),
-             py::arg("penalties"), py::arg("states"),
-             py::arg("slot_indices"), py::arg("presence_penalty"),
-             py::arg("frequency_penalty"), py::arg("penalty_decay"),
-             py::arg("temperature"), py::arg("top_k"), py::arg("top_p"),
+  module.def("sampling_forward_varlen", &sampling_forward_varlen, py::arg("logits"),
+             py::arg("penalties"), py::arg("states"), py::arg("slot_indices"),
+             py::arg("presence_penalty"), py::arg("frequency_penalty"),
+             py::arg("penalty_decay"), py::arg("temperature"), py::arg("top_k"),
+             py::arg("top_p"), py::arg("min_p") = 0.,
              py::arg("sample_capacity") = -1,
-             py::arg("num_active_samples") = py::none());
-  module.def("sampling_six_parameter_forward_varlen",
-             &sampling_six_parameter_per_request, py::arg("logits"),
-             py::arg("penalties"), py::arg("states"),
-             py::arg("slot_indices"), py::arg("presence_penalties"),
-             py::arg("frequency_penalties"), py::arg("penalty_decays"),
-             py::arg("temperatures"), py::arg("top_ks"), py::arg("top_ps"),
-             py::arg("sample_capacity") = -1,
-             py::arg("num_active_samples") = py::none());
+             py::arg("num_active_samples") = py::none(),
+             py::arg("return_processed_logprobs") = false);
 }

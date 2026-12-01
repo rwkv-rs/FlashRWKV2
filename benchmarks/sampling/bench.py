@@ -9,7 +9,7 @@ import torch
 from _timing import measure_cuda
 
 from flashrwkv2 import (
-    infer_sampling_six_parameter_forward_varlen,
+    infer_sampling_forward_varlen,
     setup_sampling_states,
 )
 
@@ -27,19 +27,16 @@ def _profile(batch_size: int, vocab_size: int) -> dict[str, object]:
     slot_indices = torch.arange(0, num_slots, 2, dtype=torch.int32, device="cuda")
     states = setup_sampling_states(20260807, num_slots)
     initial_states = states.clone()
-    top_k = 50
-    top_p = 0.9
-    penalties = torch.zeros(
-        num_slots, vocab_size, dtype=torch.float32, device="cuda"
-    )
+    penalties = torch.zeros(num_slots, vocab_size, dtype=torch.float32, device="cuda")
     presence = torch.full((batch_size,), 0.1, device="cuda")
     frequency = torch.full((batch_size,), 0.1, device="cuda")
     decays = torch.full((batch_size,), 0.996, device="cuda")
     temperatures = torch.ones(batch_size, device="cuda")
-    top_ks = torch.full((batch_size,), top_k, dtype=torch.int32, device="cuda")
-    top_ps = torch.full((batch_size,), top_p, device="cuda")
+    top_ks = torch.full((batch_size,), 50, dtype=torch.int32, device="cuda")
+    top_ps = torch.full((batch_size,), 0.9, device="cuda")
+
     def call() -> torch.Tensor:
-        return infer_sampling_six_parameter_forward_varlen(
+        return infer_sampling_forward_varlen(
             logits,
             penalties,
             states,
@@ -58,8 +55,8 @@ def _profile(batch_size: int, vocab_size: int) -> dict[str, object]:
 
     timing = measure_cuda(call, before_batch=reset)
     return {
-        "profile": f"six_parameter/b{batch_size}/v{vocab_size}",
-        "provider": "six_parameter",
+        "profile": f"sampling/b{batch_size}/v{vocab_size}",
+        "provider": "sampling",
         "batch_size": batch_size,
         "vocab_size": vocab_size,
         "steady_state": "sampling state and penalties reset before each timing batch",

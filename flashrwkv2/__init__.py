@@ -40,7 +40,7 @@ from .head.linear import (
 from .loss.l2wrap_ce import pretrain_l2wrap_ce_bf16
 from .post_norm import infer_post_norm_output_forward_varlen
 from .sampling import (
-    infer_sampling_six_parameter_forward_varlen,
+    infer_sampling_forward_varlen,
     setup_sampling_states,
 )
 from .tmix.readout import (
@@ -77,7 +77,7 @@ __all__ = [
     "infer_embedding_ln0_forward_varlen",
     "infer_head_linear_all_forward_varlen",
     "infer_post_norm_output_forward_varlen",
-    "infer_sampling_six_parameter_forward_varlen",
+    "infer_sampling_forward_varlen",
     "infer_tmix_postnorm_tokenshift_forward_varlen",
     "infer_tmix_readout_forward_varlen",
     "infer_tmix_readout_wfp8e4m3_abf16_forward_varlen",

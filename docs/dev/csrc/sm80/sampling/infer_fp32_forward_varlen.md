@@ -2,20 +2,21 @@
 
 `infer_fp32_forward_varlen.cpp` registers
 `setup_sampling_states` and
-`sampling_six_parameter_forward_varlen`. Python inputs remain compact FP32
+`sampling_forward_varlen`. Python inputs remain compact FP32
 `[B,V]` logits, an explicit Philox slot pool, and unique int32 slot indices.
 Scalar, per-request, and mixed controls share the same filtering algorithm.
-Each control reaches CUDA as a host scalar or a pointer to its existing request
-vector. Mixed Python calls no longer allocate or fill CUDA vectors for scalar
-companions. Registered names, argument order, scalar calls, vector calls, and
-public Python signatures are preserved; the existing vector overload also
-accepts scalars independently for each control.
+The binding accepts each control as a variant of a host scalar or an
+existing request tensor and passes the scalar or device pointer to the kernel.
+Tensor controls stay live across CUDA Graph replays.
 
 The CUDA implementation is adapted from [Rapid-Sampling revision
 7da725adbb5afc5b92f6c53383c3999f6809860f](https://github.com/Triang-jyed-driung/Rapid-Sampling/blob/7da725adbb5afc5b92f6c53383c3999f6809860f/sampling.cu).
 The imported algorithm uses three histogram passes over the 31 non-sign bits
 of nonnegative FP32 probabilities, partitioned as `[10,10,11]`. Padded, sharded
-histograms accumulate integer mass and token counts. The cutoff treats equal
+histograms accumulate integer mass and token counts. In the probability pass,
+`min_p` compares scaled logits against the maximum plus `log2(min_p)`.
+Probabilities below that cutoff are zeroed before normalization and histogram
+filtering. The cutoff treats equal
 probabilities symmetrically by sharing a fractional boundary weight. `top_p=1`
 disables the mass cutoff. Filtered probabilities are normalized and converted
 to uint32 weights with a total near `4.26e9`; integer prefix scans and rejection
@@ -23,6 +24,13 @@ sampling avoid floating CDF rounding and modulo bias. Probabilities below one
 quantization unit can become zero. Device arithmetic uses FP32 and integers.
 
 Each active row uses one block. Probability and uint32 weight workspaces have shape `[B,V]`.
+The optional processed log-probability output reuses the probability workspace.
+Stochastic rows overwrite probabilities during the weight loop with normalized
+log-probabilities that include fractional boundary compensation. Unfiltered
+rows recover finite log-probabilities for finite logits that underflow in
+probability space. Greedy rows write the unscaled, penalty-adjusted log-softmax
+before updating penalties. Inactive rows and invalid batches fill the optional
+output with `-inf`.
 Slot validation runs on device.
 Invalid metadata and inactive rows return `-1` before reading logits or
 advancing RNG. Slot mapping selects both RNG and penalty storage. After a draw,

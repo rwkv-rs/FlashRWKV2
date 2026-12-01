@@ -12,8 +12,10 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <tuple>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace {
 
@@ -60,7 +62,12 @@ __device__ T block_reduce(T value, T* scratch) {
   if (warp == 0) {
     T total = lane < blockDim.x / 32 ? scratch[lane] : T(0);
     if constexpr (Maximum) {
-      if (lane >= blockDim.x / 32) total = T(-FLT_MAX);
+      if (lane >= blockDim.x / 32) {
+        if constexpr (std::is_floating_point_v<T>)
+          total = T(-INFINITY);
+        else
+          total = T(-FLT_MAX);
+      }
     }
     total = warp_reduce<T, Maximum>(total);
     if (lane == 0) scratch[0] = total;
@@ -117,10 +124,10 @@ __device__ unsigned random_below32(RAND* state, unsigned total) {
 
 struct SamplingControls {
   float presence = 0.f, frequency = 0.f, decay = 1.f;
-  float temperature = 1.f, top_p = 1.f;
+  float temperature = 1.f, top_p = 1.f, min_p = 0.f;
   int top_k = -1;
   const float *presences = nullptr, *frequencies = nullptr, *decays = nullptr;
-  const float *temperatures = nullptr, *top_ps = nullptr;
+  const float *temperatures = nullptr, *top_ps = nullptr, *min_ps = nullptr;
   const int* top_ks = nullptr;
 };
 
@@ -134,6 +141,8 @@ __device__ __forceinline__ SamplingControls sampling_row_controls(SamplingContro
   controls.temperature = temperature == 0.f ? 0.f : fminf(fmaxf(temperature, .001f), 1000.f);
   controls.top_k = controls.top_ks ? controls.top_ks[row] : controls.top_k;
   controls.top_p = fminf(fmaxf(controls.top_ps ? controls.top_ps[row] : controls.top_p, 0.f), 1.f);
+  const float mp = controls.min_ps ? controls.min_ps[row] : controls.min_p;
+  controls.min_p = isnan(mp) ? 0.f : fminf(fmaxf(mp, 0.f), 1.f);
   if (controls.top_k <= 0 || controls.top_k > vocab_size) controls.top_k = vocab_size;
   if (controls.top_p == 0.f) {
     controls.top_k = 1;
@@ -154,20 +163,28 @@ __device__ __forceinline__ void update_sampling_penalties(int V, float* penaltie
   }
 }
 
+__device__ __forceinline__ bool sampling_logit_is_masked(float raw, float penalty) {
+  return (isinf(raw) && raw < 0.f) || (isinf(penalty) && penalty > 0.f);
+}
+
 __device__ __forceinline__ void sampling_greedy(int V, const float* logits, float* penalties,
                                               int* outputs, const int* slot_indices,
-                                              SamplingControls controls) {
+                                              SamplingControls controls, float* probs,
+                                              bool return_processed_logprobs) {
   const int row = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   logits += int64_t(row) * V;
+  probs += int64_t(row) * V;
   penalties += int64_t(slot_indices[row]) * V;
   __shared__ float maxima[32];
   __shared__ unsigned indices[32];
-  float maximum = -FLT_MAX;
+  float maximum = -INFINITY;
   unsigned selected = static_cast<unsigned>(V);
   for (int i = threadIdx.x; i < V; i += blockDim.x) {
-    float value = safe_float(logits[i]);
-    value -= penalties[i];
-    value = safe_float(value);
+    const float raw = logits[i], penalty = penalties[i];
+    const float value = sampling_logit_is_masked(raw, penalty)
+                            ? -INFINITY
+                            : safe_float(safe_float(raw) - penalty);
+    if (return_processed_logprobs) probs[i] = value;
     if (value > maximum || (value == maximum && unsigned(i) < selected)) {
       maximum = value;
       selected = i;
@@ -186,6 +203,19 @@ __device__ __forceinline__ void sampling_greedy(int V, const float* logits, floa
   __syncthreads();
   selected = indices[0];
   if (threadIdx.x == 0) outputs[row] = selected;
+  if (return_processed_logprobs) {
+    if (!isfinite(global_maximum)) {
+      const float uniform = -logf(float(V));
+      for (int i = threadIdx.x; i < V; i += blockDim.x) probs[i] = uniform;
+    } else {
+      float sum = 0.f;
+      for (int i = threadIdx.x; i < V; i += blockDim.x) sum += expf(probs[i] - global_maximum);
+      const float log_sum = logf(block_reduce(sum, maxima));
+      for (int i = threadIdx.x; i < V; i += blockDim.x) {
+        probs[i] = (probs[i] - global_maximum) - log_sum;
+      }
+    }
+  }
   update_sampling_penalties(V, penalties, selected, controls.presence, controls.frequency,
                               controls.decay);
 }
@@ -193,11 +223,11 @@ __device__ __forceinline__ void sampling_greedy(int V, const float* logits, floa
 __device__ __forceinline__ void sampling_body(int V, const float* logits, float* penalties,
                                               int* outputs, RAND* states, float* probs,
                                               unsigned* weights, float inv_temperature, int top_k,
-                                              float top_p, float presence, float repetition,
+                                              float top_p, float min_p, float presence, float repetition,
                                               float decay, HistogramLayout layout,
-                                              const int* slot_indices) {
+                                              const int* slot_indices, bool return_processed_logprobs) {
   const int t = threadIdx.x, b = blockIdx.x;
-  const int slot = slot_indices == nullptr ? b : slot_indices[b];
+  const int slot = slot_indices[b];
   states += slot;
   logits += int64_t(b) * V;
   probs += int64_t(b) * V;
@@ -237,6 +267,7 @@ __device__ __forceinline__ void sampling_body(int V, const float* logits, float*
   }
 
   maximum = block_reduce<float, true>(maximum, fscratch);
+  const float min_p_threshold = min_p > 0.f ? maximum + log2f(min_p) : -INFINITY;
   float denominator = 0.f;
 
   for (int i = t; i < V / 4; i += blockDim.x) {
@@ -244,7 +275,8 @@ __device__ __forceinline__ void sampling_body(int V, const float* logits, float*
     float sum = 0.f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      float p = exp2f(reinterpret_cast<float*>(&x)[j] - maximum);
+      const float v = reinterpret_cast<float*>(&x)[j];
+      const float p = v < min_p_threshold ? 0.f : exp2f(v - maximum);
       reinterpret_cast<float*>(&x)[j] = p;
       sum += p;
     }
@@ -254,6 +286,11 @@ __device__ __forceinline__ void sampling_body(int V, const float* logits, float*
 
   denominator = block_reduce(denominator, fscratch);
   const float inv_denominator = 1.f / denominator;
+  __shared__ float logprob_maximum, log_denominator;
+  if (return_processed_logprobs && t == 0) {
+    logprob_maximum = maximum;
+    log_denominator = logf(denominator);
+  }
 
   for (int i = t; i < V / 4; i += blockDim.x) {
     float4 x = reinterpret_cast<const float4*>(probs)[i];
@@ -271,7 +308,7 @@ __device__ __forceinline__ void sampling_body(int V, const float* logits, float*
 
   // Nonnegative IEEE float bits are ordered like their values. Refine only
   // the boundary bucket with the requested bit partition.
-  if (top_k < V || top_p < 1.) {
+  if (top_k < V || top_p < 1.f) {
     for (int level = 0; level < layout.passes; ++level) {
       const int shift = layout.shifts[level], bins = 1 << layout.widths[level];
       for (int bin = t; bin < bins; bin += blockDim.x) {
@@ -289,8 +326,7 @@ __device__ __forceinline__ void sampling_body(int V, const float* logits, float*
         if (level == 0 || (bits >> (shift + layout.widths[level])) ==
                               (boundary >> (shift + layout.widths[level]))) {
           int bin = shard * histogram_stride + ((bits >> shift) & (bins - 1));
-          unsigned q;
-          q = __float2uint_rn(p * mass_scale);
+          const unsigned q = __float2uint_rn(p * mass_scale);
           atomicAdd(mass + bin, q);
           atomicAdd(counts + bin, 1u);
         }
@@ -380,6 +416,9 @@ __device__ __forceinline__ void sampling_body(int V, const float* logits, float*
   // Normalize with headroom below UINT32_MAX before the integer CDF scan.
   const float factor = retained > 0.f ? 4.26e9f / retained : 0.f;
   unsigned local = 0;
+  const bool unfiltered = top_k == V && top_p == 1.f && min_p == 0.f;
+  const float log_retained = return_processed_logprobs ? logf(retained) : 0.f;
+  const float log_compensation = return_processed_logprobs ? logf(compensation) : 0.f;
 
   for (int i = t; i < V / 4; i += blockDim.x) {
     float4 x = reinterpret_cast<const float4*>(probs)[i];
@@ -388,15 +427,40 @@ __device__ __forceinline__ void sampling_body(int V, const float* logits, float*
     for (int j = 0; j < 4; ++j) {
       const float p = reinterpret_cast<float*>(&x)[j];
       const float filtered = p > threshold ? p : (p == threshold ? p * compensation : 0.f);
-      unsigned weight;
-
-      weight = unsigned(isfinite(factor) ? filtered * factor : (filtered / retained) * 4.26e9f);
+      const unsigned weight =
+          unsigned(isfinite(factor) ? filtered * factor : (filtered / retained) * 4.26e9f);
 
       values[j] = weight;
       local += weight;
     }
 
     reinterpret_cast<uint4*>(weights)[i] = make_uint4(values[0], values[1], values[2], values[3]);
+    if (return_processed_logprobs) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float p = reinterpret_cast<float*>(&x)[j];
+        float logprob = -INFINITY;
+        if (p > threshold) {
+          logprob = fminf(logf(p) - log_retained, 0.f);
+        } else if (p == threshold && p > 0.f && compensation > 0.f) {
+          logprob = fminf(logf(p) + log_compensation - log_retained, 0.f);
+        } else if (p == 0.f && unfiltered) {
+          const int idx = 4 * i + j;
+          const float raw = logits[idx], penalty = penalties[idx];
+          if (!sampling_logit_is_masked(raw, penalty)) {
+            const float v = safe_float((safe_float(raw) - penalty) * inv_temperature);
+            constexpr float ln2 = 0.6931471805599453f;
+            const float delta = v - logprob_maximum;
+            const float centered = isinf(delta)
+                                       ? v * ln2 - logprob_maximum * ln2
+                                       : delta * ln2;
+            logprob = fminf(fmaxf(centered - log_denominator - log_retained, -FLT_MAX), 0.f);
+          }
+        }
+        reinterpret_cast<float*>(&x)[j] = logprob;
+      }
+      reinterpret_cast<float4*>(probs)[i] = x;
+    }
   }
 
   unsigned cumulative = block_scan(local, iscratch);
@@ -456,21 +520,27 @@ __global__ void __launch_bounds__(1024, 1)
     sampling_kernel(int V, const float* logits, float* penalties, int* outputs, RAND* states,
                     float* probs, unsigned* weights, SamplingControls controls,
                     HistogramLayout layout, const int* slot_indices, int64_t num_slots,
-                    const int* num_active_samples, const int* status) {
+                    const int* num_active_samples, const int* status,
+                    bool return_processed_logprobs) {
   const int row = blockIdx.x;
   if (!sampling_row_is_active(row, slot_indices, num_slots, num_active_samples, status)) {
     if (threadIdx.x == 0) outputs[row] = -1;
+    if (return_processed_logprobs) {
+      probs += int64_t(row) * V;
+      for (int i = threadIdx.x; i < V; i += blockDim.x) probs[i] = -INFINITY;
+    }
     return;
   }
   controls = sampling_row_controls(controls, row, V);
   if (controls.temperature == 0.f) {
-    sampling_greedy(V, logits, penalties, outputs, slot_indices, controls);
+    sampling_greedy(V, logits, penalties, outputs, slot_indices, controls, probs,
+                    return_processed_logprobs);
     return;
   }
   sampling_body(V, logits, penalties, outputs, states, probs, weights,
                            1.4426950408889634f / controls.temperature, controls.top_k,
-                           controls.top_p, controls.presence, controls.frequency, controls.decay,
-                           layout, slot_indices);
+                           controls.top_p, controls.min_p, controls.presence, controls.frequency, controls.decay,
+                           layout, slot_indices, return_processed_logprobs);
 }
 
 }  // namespace
@@ -565,9 +635,10 @@ SamplingMetadata prepare_sampling_metadata(const at::Tensor& logits, const at::T
 
 constexpr int SAMPLING_THREADS = 1024;
 constexpr size_t HISTOGRAM_BYTES = 2 * 2049 * 2 * sizeof(unsigned);
-at::Tensor sampling_forward(at::Tensor logits, at::Tensor penalties, at::Tensor states,
-                            at::Tensor slot_indices, at::Tensor num_active_samples,
-                            SamplingControls controls) {
+std::tuple<at::Tensor, at::Tensor> sampling_forward(
+    const at::Tensor& logits, const at::Tensor& penalties, const at::Tensor& states,
+    const at::Tensor& slot_indices, const at::Tensor& num_active_samples,
+    SamplingControls controls, bool return_processed_logprobs) {
   const int B = static_cast<int>(logits.size(0));
   int V = static_cast<int>(logits.size(1));
   HistogramLayout layout{3, 2048, {10, 10, 11}, {21, 11, 0}, 2};
@@ -594,56 +665,51 @@ at::Tensor sampling_forward(at::Tensor logits, at::Tensor penalties, at::Tensor 
   }
   sampling_kernel<<<B, SAMPLING_THREADS, HISTOGRAM_BYTES, stream>>>(
       V, l, penalties.data_ptr<float>(), out, rng, prob, w, controls, layout,
-      slots, num_slots, active, status);
+      slots, num_slots, active, status, return_processed_logprobs);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return output;
+  return {std::move(output), return_processed_logprobs ? std::move(probs) : at::Tensor()};
 }
 
-SamplingControls sampling_scalar_controls(double presence, double frequency, double decay,
-                                          double temperature, int64_t top_k, double top_p, int V) {
-  SamplingControls controls;
-  controls.presence = static_cast<float>(presence);
-  controls.frequency = static_cast<float>(frequency);
-  controls.decay = static_cast<float>(decay);
-  controls.temperature =
-      temperature == 0. ? 0.f : static_cast<float>(fmin(fmax(temperature, .001), 1000.));
-  controls.top_k = top_k <= 0 || top_k > V ? V : static_cast<int>(top_k);
-  controls.top_p = static_cast<float>(fmin(fmax(top_p, 0.), 1.));
-  // Preserve a positive top-p that underflows during host double-to-float conversion.
-  if (top_p > 0. && controls.top_p == 0.f) controls.top_p = FLT_MIN;
-  return controls;
+template <typename T, typename Scalar>
+const T* sampling_control_data(const std::variant<at::Tensor, Scalar>& control, Scalar& scalar) {
+  if (const at::Tensor* vector = std::get_if<at::Tensor>(&control)) return vector->data_ptr<T>();
+  scalar = std::get<Scalar>(control);
+  return nullptr;
 }
 
 }  // namespace
 
-at::Tensor sampling_six_parameter_scalar_cuda(at::Tensor logits, at::Tensor penalties,
-                                              at::Tensor states, at::Tensor slot_indices,
-                                              double presence_penalty, double frequency_penalty,
-                                              double penalty_decay, double temperature,
-                                              int64_t top_k, double top_p,
-                                              at::Tensor num_active_samples) {
-  auto controls =
-      sampling_scalar_controls(presence_penalty, frequency_penalty, penalty_decay, temperature,
-                               top_k, top_p, static_cast<int>(logits.size(1)));
-  return sampling_forward(logits, penalties, states, slot_indices, num_active_samples,
-                                controls);
-}
+using FloatSamplingParameter = std::variant<at::Tensor, double>;
+using IntSamplingParameter = std::variant<at::Tensor, int64_t>;
 
-at::Tensor sampling_six_parameter_per_request_cuda(
-    at::Tensor logits, at::Tensor penalties, at::Tensor states, at::Tensor slot_indices,
-    at::Tensor presence_penalties, at::Tensor frequency_penalties, at::Tensor penalty_decays,
-    at::Tensor temperatures, at::Tensor top_ks, at::Tensor top_ps,
-    double presence_penalty, double frequency_penalty, double penalty_decay,
-    double temperature, int64_t top_k, double top_p, at::Tensor num_active_samples) {
-  auto controls = sampling_scalar_controls(presence_penalty, frequency_penalty, penalty_decay,
-                                           temperature, top_k, top_p,
-                                           static_cast<int>(logits.size(1)));
-  controls.presences = presence_penalties.defined() ? presence_penalties.data_ptr<float>() : nullptr;
-  controls.frequencies = frequency_penalties.defined() ? frequency_penalties.data_ptr<float>() : nullptr;
-  controls.decays = penalty_decays.defined() ? penalty_decays.data_ptr<float>() : nullptr;
-  controls.temperatures = temperatures.defined() ? temperatures.data_ptr<float>() : nullptr;
-  controls.top_ks = top_ks.defined() ? top_ks.data_ptr<int>() : nullptr;
-  controls.top_ps = top_ps.defined() ? top_ps.data_ptr<float>() : nullptr;
+std::tuple<at::Tensor, at::Tensor> sampling_forward_varlen_cuda(
+    const at::Tensor& logits, const at::Tensor& penalties, const at::Tensor& states,
+    const at::Tensor& slot_indices, const FloatSamplingParameter& presence_penalty,
+    const FloatSamplingParameter& frequency_penalty, const FloatSamplingParameter& penalty_decay,
+    const FloatSamplingParameter& temperature, const IntSamplingParameter& top_k,
+    const FloatSamplingParameter& top_p, const FloatSamplingParameter& min_p,
+    const at::Tensor& num_active_samples, bool return_processed_logprobs) {
+  SamplingControls controls;
+  double presence = 0., frequency = 0., decay = 1., temp = 1., p = 1., mp = 0.;
+  int64_t k = -1;
+  controls.presences = sampling_control_data<float>(presence_penalty, presence);
+  controls.frequencies = sampling_control_data<float>(frequency_penalty, frequency);
+  controls.decays = sampling_control_data<float>(penalty_decay, decay);
+  controls.temperatures = sampling_control_data<float>(temperature, temp);
+  controls.top_ks = sampling_control_data<int>(top_k, k);
+  controls.top_ps = sampling_control_data<float>(top_p, p);
+  controls.min_ps = sampling_control_data<float>(min_p, mp);
+  controls.presence = static_cast<float>(presence);
+  controls.frequency = static_cast<float>(frequency);
+  controls.decay = static_cast<float>(decay);
+  controls.temperature = temp == 0. ? 0.f : static_cast<float>(fmin(fmax(temp, .001), 1000.));
+  const int V = static_cast<int>(logits.size(1));
+  controls.top_k = k <= 0 || k > V ? V : static_cast<int>(k);
+  controls.top_p = static_cast<float>(fmin(fmax(p, 0.), 1.));
+  controls.min_p = static_cast<float>(fmin(fmax(mp, 0.), 1.));
+  // Preserve positive cutoffs that underflow during host double-to-float conversion.
+  if (p > 0. && controls.top_p == 0.f) controls.top_p = FLT_MIN;
+  if (mp > 0. && controls.min_p == 0.f) controls.min_p = FLT_MIN;
   return sampling_forward(logits, penalties, states, slot_indices, num_active_samples,
-                                controls);
+                          controls, return_processed_logprobs);
 }
