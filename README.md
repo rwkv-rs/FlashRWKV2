@@ -16,7 +16,7 @@ English | [简体中文](README_CN.md)
 
 ---
 
-**FlashRWKV2** is the community operator backend for **RWKV-7**, built on **TileLang** for both training and high-throughput serving. It exposes RWKV-7's highest semantic fusion islands (`tokenshift`, `wkv_prepare`, `wkv7`, `readout`, `cmix`, `head`, `sampling`, `mtp`) while keeping tiling, dispatch, and hardware specialization clean and internal.
+**FlashRWKV2** is the community operator backend for **RWKV-7**, built on **TileLang** for both training and high-throughput serving. It exposes RWKV-7's highest semantic fusion islands (`tokenshift`, `wkv_prepare`, `wkv7`, `readout`, `cmix`, `head`, `sampling`) while keeping tiling, dispatch, and hardware specialization clean and internal.
 
 Complete models, schedulers, and training frameworks stay lightweight in downstream projects — FlashRWKV2 handles the fast, numerically exact kernels underneath.
 
@@ -35,7 +35,6 @@ Choosing an RWKV-7 kernel backend usually involves trade-offs across **backend p
 | **Serving State Pool & Live Graphs** | **Built-in** (FP16 + DeltaLog, COW slots, live CUDA Graph metadata validation) | No | Fixed-batch state (no scheduler / varlen) | Functional state I/O (caller manages pools & graphs) |
 | **PEFT (LoRA / NoRA)** | **Built-in** (TMix, CMix, LM Head; skips `dW` when frozen) | Limited / manual | No | External wrappers |
 | **RL Rollout & InfCtx** | **Bitwise learner–rollout parity** (`fp32io16` + differentiable `rl_infctx`) | No serving rollout | Train–infer FP16 mismatch | Functional recurrent state |
-| **Speculative Decoding** | **Built-in** (batched `LightMTP DraftLoop`, scratch verification, state-only commit and optional per-token checkpoints) | No | No | No |
 
 ### Key Highlights
 
@@ -58,7 +57,7 @@ flowchart LR
     RO --> CMix["CMix<br/>(PostNorm + Shift + ReLU² FFN)"]
     CMix --> PN["PostNorm"]
     PN --> Head["LM Head<br/>(FP32 Logits / Chunked CE / L2Wrap)"]
-    Head --> Sample["6-Param Sampling<br/>& LightMTP DraftLoop"]
+    Head --> Sample["6-Param Sampling"]
 ```
 
 ---
@@ -175,25 +174,9 @@ y = flashrwkv2.infer_tmix_wkv7_recurrent_fp16_forward_varlen(
 state_handle.materialize_slots_(state_indices)
 ```
 
-### 3. Speculative Drafting with `LightMTP DraftLoop`
+### 3. Speculative verification
 
-```python
-from flashrwkv2.mtp import DraftLoop
-
-loop = DraftLoop.from_state_dict(mtp_weights, lm_head_weight, depth=4)
-
-# CUDA BF16 hidden [B, C] and CUDA int64 token_ids [B]
-eager_ids = loop(hidden, token_ids, embed).clone()  # [B, 4]
-
-# Capture separate CUDA Graphs for the batch sizes used by the scheduler
-for batch_size in (1, 4, 64, 320, 512):
-    loop.capture(embed, batch_size=batch_size)
-graph_ids = loop.replay(hidden, token_ids)
-```
-
-Drafting retains only the token IDs across steps. Each step releases its FP32 `[B, V]` logits after argmax. The loader supports canonical `mtp.*` weights, legacy `block.*` sidecars, and optional LoRA/NoRA parameters for the LM head.
-
-For low-memory verification, copy active WKV slots into a single-layer scratch pool and run Verify with `save=False`. Pack each sequence's `accepted_b + 1` tokens for Commit and advance the main pool with `r=None`. A live metadata ticket limits each graph replay's slot copy to the active rows. See the [WKV7 recurrence API](docs/kernel_api.md#infer_tmix_wkv7_recurrent_fp16_forward_varlen--fp32io16).
+Pass candidate state slots and the previous accepted index to verify directly into the state pools. Pass accepted lengths to advance existing slots by a prefix of each packed row. [API](docs/kernel_api.md#speculative-state-modes).
 
 ---
 
@@ -238,8 +221,9 @@ PYTHONPATH=benchmarks ./.venv/bin/python benchmarks/tmix/wkv7/bench.py \
   --metadata live --slot-order random --state-pool-size 320 \
   --cases 255x1+1x4 255x1+1x256 1x1024
 
-# Benchmark LightMTP DraftLoop (RWKV-7 G1k 7.2B draft shape, B=1/4/64/320/512)
-PYTHONPATH=benchmarks ./.venv/bin/python benchmarks/mtp/bench.py --depth 4
+# Time ROSA prefill and decode with an 8,193-token history
+PYTHONPATH=benchmarks ./.venv/bin/python benchmarks/cmix/bench.py \
+  --operator rosa --batch 1 --seqlen 8193 --timing-mode graph
 ```
 
 ---
@@ -248,7 +232,7 @@ PYTHONPATH=benchmarks ./.venv/bin/python benchmarks/mtp/bench.py --depth 4
 
 | Document | Audience | Contents |
 | --- | --- | --- |
-| [Quickstart & Recipes](docs/usr/quickstart.md) | Users | End-to-end training block, LoRA/NoRA, RL rollout, MTP rewind, benchmarks |
+| [Quickstart & Recipes](docs/usr/quickstart.md) | Users | End-to-end training block, LoRA/NoRA, RL rollout, speculative verification, benchmarks |
 | [Serving & State Guide](docs/usr/serving.md) | Serving Engineers | FP16 vs FP32 state, DeltaLog memory budgeting, COW pools, live CUDA Graphs |
 | [Kernel API & Numerical Contract](docs/kernel_api.md) | Integrators | Complete operator table, math definitions, shapes, dtypes, compilation rules |
 | [Release Acceptance](docs/dev/release.md) | Maintainers | Dual-GPU SM89/SM120 verification and manual PyPI publishing |
@@ -259,7 +243,6 @@ PYTHONPATH=benchmarks ./.venv/bin/python benchmarks/mtp/bench.py --depth 4
 ## Acknowledgements & License
 
 - Reference RWKV-7 algorithms and implementations: [BlinkDL/RWKV-LM](https://github.com/BlinkDL/RWKV-LM), [BlinkDL/Albatross](https://github.com/BlinkDL/Albatross)
-- LightMTP speculative drafting reference: [Joluck/tilerwkv](https://github.com/Joluck/tilerwkv/commit/409b492e952086a61d89817d8032375a851b51da)
 - Kernel DSL & compiler: [TileLang](https://github.com/tile-ai/tilelang)
 
 FlashRWKV2 is distributed under the [MIT License](LICENSE).

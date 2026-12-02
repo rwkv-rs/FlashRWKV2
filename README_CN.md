@@ -16,7 +16,7 @@
 
 ---
 
-**FlashRWKV2** 是面向 **RWKV-7** 的社区权威高性能算子库，基于 **TileLang** 构建，同时服务于预训练、PEFT 微调、RL Rollout 与线上高并发推理。它对外只暴露模型语义层面的高阶融合岛（`tokenshift`、`wkv_prepare`、`wkv7`、`readout`、`cmix`、`head`、`sampling`、`mtp`），将分块、调度与硬件特化优雅地收敛在内部。
+**FlashRWKV2** 是面向 **RWKV-7** 的社区权威高性能算子库，基于 **TileLang** 构建，同时服务于预训练、PEFT 微调、RL Rollout 与线上高并发推理。它对外只暴露模型语义层面的高阶融合岛（`tokenshift`、`wkv_prepare`、`wkv7`、`readout`、`cmix`、`head`、`sampling`），将分块、调度与硬件特化优雅地收敛在内部。
 
 完整模型结构、调度器与训练框架保持由下游项目掌控，FlashRWKV2 专注提供极致性能且数值严格对齐的底层算子。
 
@@ -35,7 +35,6 @@
 | **推理状态池与 Live Graph** | **内建支持**（FP16 + DeltaLog、COW 槽位拷贝、Live CUDA Graph 校验） | 不支持 | 固定 batch 状态（无调度、无 varlen） | 函数式 state I/O（状态池与 Graph 由调用方管理） |
 | **PEFT（LoRA / NoRA）** | **原生融合**（TMix / CMix / LM Head；冻结基座自动跳过 `dW`） | 支持有限 / 需手改 | 不支持 | 外部封装 |
 | **RL Rollout / 无限上下文** | **FP32 State 逐位对齐**（`fp32io16` + 可微 `rl_infctx`） | 无推理 Rollout | FP16 训推不一致 | 函数式递推 state |
-| **投机解码（LightMTP）** | **内置支持**（逐 token 状态导出 + `DraftLoop` CUDA Graph） | 不支持 | 不支持 | 不支持 |
 
 ### 核心亮点
 
@@ -58,7 +57,7 @@ flowchart LR
     RO --> CMix["CMix<br/>(PostNorm + Shift + ReLU² FFN)"]
     CMix --> PN["PostNorm"]
     PN --> Head["LM Head<br/>(FP32 Logits / 分块 CE / L2Wrap)"]
-    Head --> Sample["六参数采样<br/>& LightMTP DraftLoop"]
+    Head --> Sample["六参数采样"]
 ```
 
 ---
@@ -175,20 +174,9 @@ y = flashrwkv2.infer_tmix_wkv7_recurrent_fp16_forward_varlen(
 state_handle.materialize_slots_(state_indices)
 ```
 
-### 3. LightMTP 投机解码草稿循环
+### 3. 投机验证
 
-```python
-from flashrwkv2.mtp import DraftLoop
-
-loop = DraftLoop.from_state_dict(sidecar_weights, lm_head_weight, depth=4, eps=1e-5)
-
-# Eager 模式
-eager_ids = loop(hidden, token_ids, embed).clone()
-
-# CUDA Graph 捕获与重放
-loop.capture(embed)
-graph_ids = loop.replay(hidden, token_ids)
-```
+传入候选状态槽位与上次接受的索引，可直接将验证结果写入状态池。传入接受长度时，只提交各序列的指定前缀。 [API](docs/kernel_api.md#speculative-state-modes).
 
 ---
 
@@ -233,8 +221,9 @@ PYTHONPATH=benchmarks ./.venv/bin/python benchmarks/tmix/wkv7/bench.py \
   --metadata live --slot-order random --state-pool-size 320 \
   --cases 255x1+1x4 255x1+1x256 1x1024
 
-# LightMTP DraftLoop 基准（RWKV-7 G1k 7.2B 草稿尺寸）
-PYTHONPATH=benchmarks ./.venv/bin/python benchmarks/mtp/bench.py --depth 4
+# ROSA 预填充与单 token 解码基准（历史长度 8193）
+PYTHONPATH=benchmarks ./.venv/bin/python benchmarks/cmix/bench.py \
+  --operator rosa --batch 1 --seqlen 8193 --timing-mode graph
 ```
 
 ---
@@ -243,7 +232,7 @@ PYTHONPATH=benchmarks ./.venv/bin/python benchmarks/mtp/bench.py --depth 4
 
 | 文档 | 适用对象 | 核心内容 |
 | --- | --- | --- |
-| [快速上手与实战配方](docs/usr/quickstart.md) | 开发者 / 研究者 | 完整 RWKV-7 Block 训练、LoRA/NoRA、RL Rollout、MTP 状态回退、Benchmark |
+| [快速上手与实战配方](docs/usr/quickstart.md) | 开发者 / 研究者 | 完整 RWKV-7 Block 训练、LoRA/NoRA、RL Rollout、投机验证、Benchmark |
 | [推理服务与状态管理指南](docs/usr/serving.md) | 推理引擎工程师 | FP16 vs FP32 状态选型、DeltaLog 显存规划、前缀缓存 COW、Live CUDA Graph |
 | [Kernel API 与数值契约](docs/kernel_api.md) | 框架集成者 | 完整公开算子清单、递推公式、Tensor 布局与编译契约 |
 | [发版验收](docs/dev/release.md) | 维护者 | SM89/SM120 双卡验收与手动发布 PyPI |
@@ -254,7 +243,6 @@ PYTHONPATH=benchmarks ./.venv/bin/python benchmarks/mtp/bench.py --depth 4
 ## 致谢与许可证
 
 - RWKV-7 权威参考实现：[BlinkDL/RWKV-LM](https://github.com/BlinkDL/RWKV-LM)、[BlinkDL/Albatross](https://github.com/BlinkDL/Albatross)
-- LightMTP 投机解码参考：[Joluck/tilerwkv](https://github.com/Joluck/tilerwkv/commit/409b492e952086a61d89817d8032375a851b51da)
 - Kernel DSL 与编译器：[TileLang](https://github.com/tile-ai/tilelang)
 
 FlashRWKV2 基于 [MIT License](LICENSE) 开源。

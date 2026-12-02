@@ -63,6 +63,9 @@ def infer_cmix_forward_varlen(
     key_use_nora: bool = False,
     value_use_nora: bool = False,
     save_normalized: torch.Tensor | None = None,
+    spec_state_indices: torch.Tensor | None = None,
+    prev_accepted_idx: torch.Tensor | None = None,
+    seq_accepted_lens: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Packed BF16 res/ln, TokenShift, ReLU², and FFN projections (updates ``shift_state_pool`` in place).
 
@@ -83,6 +86,7 @@ def infer_cmix_forward_varlen(
         x, res, weight, bias, (x_k,), shift_state_pool, cu_seqlens, state_indices,
         max_seqlen, eps, validated_metadata, save_normalized=save_normalized,
         save_inputs=(key_weight, value_weight, key_lora_a, key_lora_b, value_lora_a, value_lora_b),
+        spec_state_indices=spec_state_indices, prev_accepted_idx=prev_accepted_idx, seq_accepted_lens=seq_accepted_lens,
     )
     return residual, _project(mixed, key_weight, value_weight, adapters)
 
@@ -251,6 +255,9 @@ def infer_cmix_postnorm_tokenshift_forward_varlen(
     eps: float = 1.0e-5,
     validated_metadata: object | None = None,
     save_normalized: torch.Tensor | None = None,
+    spec_state_indices: torch.Tensor | None = None,
+    prev_accepted_idx: torch.Tensor | None = None,
+    seq_accepted_lens: torch.Tensor | None = None,
     quantize_fp8: bool = False,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
@@ -307,9 +314,12 @@ def infer_cmix_postnorm_tokenshift_forward_varlen(
             state_pool_size=shift_state_pool.shape[0], max_seqlen=max_seqlen,
         )
     ticket._check_compatible(cu_seqlens, state_indices, rows, shift_state_pool.shape[0], launch_max)
-    indices, status = ticket._state_indices_snapshot(), ticket._status()
+    indices, status = ticket._state_indices_snapshot(), ticket._base_status()
+    plan = ticket._speculative_plan(spec_state_indices, prev_accepted_idx, seq_accepted_lens)
+    if plan is not None:
+        status = plan.status
     # A live ticket's status and snapshots are produced together on the current stream.
-    if ticket._max_seqlen() == 1 and rows == indices.numel():
+    if plan is None and ticket._max_seqlen() == 1 and rows == indices.numel():
         res_out, normed, flat, flat_fp8, flat_scale = moe_prep_rows(
             x, res, weight, bias, x_k, shift_state_pool, indices, status, float(eps),
             save_normalized, quantize_fp8, decode=True,
@@ -323,17 +333,27 @@ def infer_cmix_postnorm_tokenshift_forward_varlen(
             )
         else:
             normed, res_out = norm(x, weight, bias, eps, res, return_res=True)
-        initial = gather_state(shift_state_pool, indices, status)
-        (flat,), final = tokenshift(
-            normed, (x_k,), ticket._query_start_loc_snapshot(), initial,
-            _status=status, _save_normalized=save_normalized, _fill_inactive=live,
-        )
+        cu = ticket._query_start_loc_snapshot()
+        if plan is None:
+            initial = gather_state(shift_state_pool, indices, status)
+            (flat,), final = tokenshift(
+                normed, (x_k,), cu, initial, _status=status,
+                _save_normalized=save_normalized, _fill_inactive=live,
+            )
+        else:
+            from ..tmix.tokenshift.tilelang import speculative_tokenshift
+
+            (flat,) = speculative_tokenshift(
+                normed, res_out, (x_k,), cu, shift_state_pool, plan,
+                save_normalized=save_normalized, fill_inactive=live,
+            )
         flat_fp8 = flat_scale = None
         if quantize_fp8:
             from .._internal.fp8 import quantize_rows
 
             (flat_fp8, flat_scale), = quantize_rows(flat, status=status if live else None)
-        scatter_state(shift_state_pool, final, indices, status)
+        if plan is None:
+            scatter_state(shift_state_pool, final, indices, status)
     topk_weights, topk_indices = moe_router(
         flat, router_weight, e_score_correction_bias, top_k, float(routed_scaling_factor),
         norm_topk_prob, status,
@@ -398,11 +418,279 @@ def infer_cmix_deepembed_rosa_forward_varlen(
     return moe_epilogue(routed_out, shared_out, deepembed, rosa, residual)
 
 
+class _CmixRosaState:
+    """GPU-resident token history and committed length for each ROSA slot."""
+
+    def __init__(self, max_slots, max_seqlen, device):
+        self.tokens = torch.empty((max_slots, max_seqlen), dtype=torch.int32, device=device)
+        self.lengths = torch.zeros(max_slots, dtype=torch.int32, device=device)
+
+    @property
+    def memory_layout(self) -> dict[str, int]:
+        slots = self.lengths.numel()
+        size = (self.tokens.nbytes + self.lengths.nbytes) // slots
+        return {
+            "base_bytes_per_slot": size,
+            "private_bytes_per_slot": 0,
+            "bytes_per_slot": size,
+            "fixed_workspace_nbytes": 0,
+            "total_nbytes": size * slots,
+        }
+
+    def _check_indices(self, name, indices):
+        from .._internal.state import check_state_index_tensor
+
+        if not isinstance(indices, torch.Tensor) or indices.ndim != 1:
+            raise ValueError(f"{name} must have shape [K]")
+        check_state_index_tensor(name, indices, (indices.numel(),), self.tokens.device)
+
+    def reset_slots_(self, indices: torch.Tensor) -> _CmixRosaState:
+        from .._internal.state import check_cuda_condition
+
+        self._check_indices("indices", indices)
+        valid = (indices >= 0) & (indices < self.lengths.numel())
+        check_cuda_condition(valid.all(), "indices must be within the ROSA state pool")
+        self.lengths.index_fill_(0, indices.clamp(0, self.lengths.numel() - 1).long(), 0)
+        return self
+
+    def copy_slots_(
+        self, source: _CmixRosaState, source_indices: torch.Tensor, destination_indices: torch.Tensor,
+        *, validated_metadata: object | None = None,
+    ) -> _CmixRosaState:
+        """Copy committed prefixes, including overlapping slot permutations."""
+        from .._internal.state import checked_status, gather_state
+        from .tilelang import _rosa_copy
+
+        if self.tokens.device != source.tokens.device or self.tokens.shape[1] != source.tokens.shape[1]:
+            raise ValueError("ROSA state pools must share the device and sequence capacity")
+        source._check_indices("source_indices", source_indices)
+        self._check_indices("destination_indices", destination_indices)
+        batch = source_indices.numel()
+        if destination_indices.numel() != batch:
+            raise ValueError("source and destination indices must contain the same number of slots")
+        if validated_metadata is None:
+            active = torch.ones(batch, dtype=torch.bool, device=self.tokens.device)
+            status = source_indices.new_zeros(3)
+            status[2].fill_(batch)
+        else:
+            status = validated_metadata._status()
+            if status.device != self.tokens.device or validated_metadata._state_indices_snapshot().numel() != batch:
+                raise ValueError("slot indices must match the metadata sequence capacity and device")
+            rows = torch.arange(batch, device=self.tokens.device)
+            active = (status[0] == 0) & (rows < status[2])
+        if not batch:
+            return self
+        dst_slots = self.lengths.numel()
+        ordered = torch.where(active, destination_indices, dst_slots).sort().values
+        valid = (
+            (~active | ((source_indices >= 0) & (source_indices < source.lengths.numel())
+                        & (destination_indices >= 0) & (destination_indices < dst_slots))).all()
+            & ((ordered[1:] == dst_slots) | (ordered[1:] != ordered[:-1])).all()
+        )
+        live = validated_metadata is not None and validated_metadata._is_graph()
+        status = checked_status(status, valid, "active ROSA slots must be in range with unique destinations", live=live)
+        lengths = source.lengths[source_indices.clamp(0, source.lengths.numel() - 1).long()]
+        tokens = source.tokens
+        if tokens is self.tokens:
+            tokens = gather_state(tokens, source_indices, status)
+            source_indices = torch.arange(batch, dtype=torch.int32, device=tokens.device)
+        _rosa_copy()(tokens, self.tokens, self.lengths, source_indices, destination_indices, lengths, status)
+        return self
+
+    def advance_slots_(
+        self, indices: torch.Tensor, delta_lengths: torch.Tensor, *,
+        num_active_sequences: torch.Tensor | None = None,
+    ) -> _CmixRosaState:
+        """Commit a staged suffix or rewind lengths without moving token history."""
+        from .._internal.state import check_state_index_tensor, checked_status, scatter_state
+
+        self._check_indices("indices", indices)
+        batch, device = indices.numel(), self.tokens.device
+        check_state_index_tensor("delta_lengths", delta_lengths, (batch,), device)
+        if num_active_sequences is not None:
+            if not isinstance(num_active_sequences, torch.Tensor) or num_active_sequences.numel() != 1:
+                raise ValueError("num_active_sequences must be a one-element CUDA int32 tensor")
+            check_state_index_tensor("num_active_sequences", num_active_sequences, num_active_sequences.shape, device)
+        if not batch:
+            return self
+        status = indices.new_zeros(3)
+        if num_active_sequences is None:
+            status[2].fill_(batch)
+            active = torch.ones(batch, dtype=torch.bool, device=device)
+            valid_count = True
+        else:
+            count = num_active_sequences.reshape(())
+            status[2] = count
+            active = torch.arange(batch, device=device) < count
+            valid_count = (count >= 0) & (count <= batch)
+        slots, capacity = self.tokens.shape
+        new_lengths = self.lengths[indices.clamp(0, slots - 1).long()].long() + delta_lengths
+        ordered = torch.where(active, indices, slots).sort().values
+        valid = (
+            (~active | ((indices >= 0) & (indices < slots) & (new_lengths >= 0) & (new_lengths <= capacity))).all()
+            & ((ordered[1:] == slots) | (ordered[1:] != ordered[:-1])).all()
+        )
+        live = (
+            num_active_sequences is not None
+            and not torch.compiler.is_compiling()
+            and torch.cuda.is_current_stream_capturing()
+        )
+        status = checked_status(
+            status, valid & valid_count, "invalid ROSA active count, slot indices, or updated lengths", live=live,
+        )
+        scatter_state(self.lengths[:, None], new_lengths.int()[:, None], indices, status)
+        return self
+
+
+def prepare_cmix_rosa_state(
+    max_slots: int, max_seqlen: int, *, device: torch.device | str | int = "cuda",
+) -> _CmixRosaState:
+    """Allocate an empty ROSA history with a fixed token capacity per slot."""
+    from ..tmix.wkv7 import _require_positive_int
+
+    _require_positive_int("max_slots", max_slots)
+    _require_positive_int("max_seqlen", max_seqlen)
+    device = torch.device(device) if not isinstance(device, int) else torch.device("cuda", device)
+    if device.type != "cuda":
+        raise ValueError("ROSA state device must be CUDA")
+    return _CmixRosaState(max_slots, max_seqlen, device)
+
+
+def _check_rosa_ids(input_ids):
+    if (
+        not isinstance(input_ids, torch.Tensor)
+        or not input_ids.is_cuda
+        or input_ids.dtype not in (torch.int32, torch.int64)
+        or not input_ids.is_contiguous()
+    ):
+        raise ValueError("input_ids must be contiguous CUDA int32 or int64")
+
+
+def _rosa_static_metadata(cu, ids, *, indices=None, pool_size=None, max_seqlen=None):
+    from .._internal.state import check_cuda_condition, check_state_index_tensor
+
+    if not isinstance(cu, torch.Tensor) or cu.ndim != 1 or cu.numel() < 1:
+        raise ValueError("cu_seqlens must have shape [B+1]")
+    check_state_index_tensor("cu_seqlens", cu, (cu.numel(),), ids.device)
+    batch = cu.numel() - 1
+    lengths = cu[1:] - cu[:-1]
+    valid = (cu[0] == 0) & (cu[-1] == ids.numel()) & (cu[1:] >= cu[:-1]).all()
+    if indices is not None:
+        check_state_index_tensor("state_indices", indices, (batch,), ids.device)
+        ordered = indices.sort().values
+        valid = valid & ((indices >= 0) & (indices < pool_size)).all() & (ordered[1:] != ordered[:-1]).all()
+    if max_seqlen is not None and batch:
+        valid = valid & (lengths.max() == max_seqlen)
+    check_cuda_condition(valid, "invalid packed ROSA offsets, state indices, or max_seqlen")
+    status = cu.new_zeros(3)
+    status[1].fill_(ids.numel())
+    status[2].fill_(batch)
+    return status, lengths
+
+
+@torch.no_grad()
+def infer_cmix_rosa_forward_varlen(
+    input_ids: torch.Tensor, *,
+    state: _CmixRosaState, cu_seqlens: torch.Tensor, state_indices: torch.Tensor,
+    max_seqlen: int | None = None, validated_metadata: object | None = None,
+    spec_state_indices: torch.Tensor | None = None, prev_accepted_idx: torch.Tensor | None = None,
+    seq_accepted_lens: torch.Tensor | None = None, commit: bool = True,
+) -> torch.Tensor:
+    """Find the most recent longest-suffix successor and update packed ROSA histories."""
+    from .._internal.state import checked_status, speculative_state_plan
+    from ..tmix.wkv7 import _validate_launch_max_seqlen
+    from .tilelang import _id_dtype, _rosa_write, rosa_matches
+
+    ticket = validated_metadata
+    speculative_args = (spec_state_indices, prev_accepted_idx, seq_accepted_lens)
+    if not commit and (
+        any(arg is not None for arg in speculative_args)
+        or (ticket is not None and ticket._has_prepared_speculation())
+    ):
+        raise ValueError("commit=False cannot be combined with speculative state modes")
+
+    _check_rosa_ids(input_ids)
+    if not isinstance(state, _CmixRosaState):
+        raise TypeError("state must be a prepared CMix ROSA state")
+    if input_ids.ndim != 1 or input_ids.device != state.tokens.device:
+        raise ValueError("input_ids must have shape [N] on the ROSA state device")
+    if not isinstance(state_indices, torch.Tensor):
+        raise ValueError("state_indices must be a CUDA int32 tensor")
+    launch_max = _validate_launch_max_seqlen(max_seqlen)
+    slots, capacity = state.tokens.shape
+    live = ticket is not None and ticket._is_graph()
+    if ticket is None:
+        status, lengths = _rosa_static_metadata(
+            cu_seqlens, input_ids, indices=state_indices, pool_size=slots, max_seqlen=max_seqlen,
+        )
+        plan = speculative_state_plan(cu_seqlens, state_indices, status, slots, *speculative_args)
+    else:
+        ticket._check_compatible(cu_seqlens, state_indices, input_ids.numel(), slots, launch_max)
+        cu_seqlens, state_indices, status = (
+            ticket._query_start_loc_snapshot(), ticket._state_indices_snapshot(), ticket._base_status(),
+        )
+        plan = ticket._speculative_plan(*speculative_args)
+        if plan is None:
+            lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+        max_seqlen = ticket._max_seqlen()
+    sources, destinations = state_indices, state_indices[:, None]
+    if plan is not None:
+        sources, destinations, lengths, status = plan.sources, plan.destinations, plan.lengths, plan.status
+    if not input_ids.numel():
+        return torch.empty_like(input_ids, dtype=torch.int64)
+    bases = state.lengths[sources.clamp(0, slots - 1).long()]
+    active = torch.arange(sources.numel(), device=sources.device) < status[2]
+    valid = (~active | (lengths <= capacity - bases)).all()
+    if input_ids.dtype == torch.int64:
+        rows = torch.arange(input_ids.numel(), device=input_ids.device)
+        fits = (input_ids >= -(1 << 31)) & (input_ids < (1 << 31))
+        valid = valid & ((rows >= status[1]) | fits).all()
+    status = checked_status(
+        status, valid, "ROSA history exceeds capacity or an active token ID does not fit in int32", live=live,
+    )
+    max_chunk = min(capacity, max_seqlen or input_ids.numel())
+    output = rosa_matches(
+        input_ids, cu_seqlens, status, lengths, capacity, max_chunk, history=state.tokens, sources=sources, bases=bases,
+    )
+    copy_prefix = plan is not None and plan.verify
+    write_positions = capacity if copy_prefix else max_chunk
+    _rosa_write(_id_dtype(input_ids), destinations.shape[1], commit, copy_prefix)(
+        input_ids, state.tokens, state.lengths, cu_seqlens, sources, destinations, bases, lengths, status,
+        (write_positions + 255) // 256,
+    )
+    return output
+
+
+@torch.no_grad()
+def pretrain_cmix_rosa_forward(input_ids: torch.Tensor, *, cu_seqlens: torch.Tensor | None = None) -> torch.Tensor:
+    """Return exact ROSA successor IDs for dense or packed CUDA input IDs."""
+    from .tilelang import rosa_matches
+
+    _check_rosa_ids(input_ids)
+    if cu_seqlens is None:
+        if input_ids.ndim != 2:
+            raise ValueError("input_ids without cu_seqlens must have shape [B,T]")
+        batch, max_positions = input_ids.shape
+        cu_seqlens = torch.arange(batch + 1, device=input_ids.device, dtype=torch.int32) * max_positions
+    else:
+        if input_ids.ndim != 1 and (input_ids.ndim != 2 or input_ids.shape[0] != 1):
+            raise ValueError("packed input_ids must have shape [N] or [1,N]")
+        max_positions = input_ids.numel()
+    ids = input_ids.view(-1)
+    status, lengths = _rosa_static_metadata(cu_seqlens, ids)
+    if not ids.numel():
+        return torch.empty_like(input_ids, dtype=torch.int64)
+    return rosa_matches(ids, cu_seqlens, status, lengths, max_positions, max_positions).view_as(input_ids)
+
+
 __all__ = [
     "infer_cmix_deepembed_rosa_forward_varlen",
     "infer_cmix_forward_varlen",
     "infer_cmix_postnorm_tokenshift_forward_varlen",
+    "infer_cmix_rosa_forward_varlen",
+    "prepare_cmix_rosa_state",
     "pretrain_cmix_bf16",
     "pretrain_cmix_deepembed_rosa_bf16",
+    "pretrain_cmix_rosa_forward",
     "pretrain_cmix_tokenshift_bf16",
 ]

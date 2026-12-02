@@ -241,6 +241,90 @@ def _forward(
     return kernel
 
 
+@tilelang.jit(pass_configs={"tl.enable_fast_math": False}, compile_flags=["--fmad=false"])
+def _speculative_forward(channels, count, width, save_normalized, fill_inactive):
+    rows, batch, slots = T.dynamic("rows, batch, slots")
+    block = 256
+
+    @T.prim_func
+    def kernel(
+        X: T.Tensor((rows, channels), "bfloat16"),
+        Res: T.Tensor((rows, channels), "bfloat16"),
+        Mix: T.Tensor((count, channels), "bfloat16"),
+        CU: T.Tensor((batch + 1,), "int32"),
+        Pool: T.Tensor((slots, channels), "bfloat16"),
+        Sources: T.Tensor((batch,), "int32"),
+        Destinations: T.Tensor((batch, width), "int32"),
+        Lengths: T.Tensor((batch,), "int32"),
+        Status: T.Tensor((3,), "int32"),
+        Saved: T.Tensor((rows if save_normalized else 0, channels), "bfloat16"),
+        Y: T.Tensor((count, rows, channels), "bfloat16"),
+    ):
+        with T.Kernel(T.ceildiv(channels, block), batch, threads=128) as (tile, seq):
+            previous = T.alloc_fragment((block,), "float32")
+            current = T.alloc_fragment((block,), "float32")
+            if Status[0] == 0 and seq < Status[2]:
+                start, end = CU[seq], CU[seq + 1]
+                length = Lengths[seq]
+                per_token = T.if_then_else(width > 1, Destinations[seq, 1] >= 0, False)
+                if end > start:
+                    for c in T.Parallel(block):
+                        channel = tile * block + c
+                        if channel < channels:
+                            previous[c] = Pool[Sources[seq], channel]
+                    for t in T.serial(end - start):
+                        for c in T.Parallel(block):
+                            channel = tile * block + c
+                            if channel < channels:
+                                current[c] = X[start + t, channel]
+                                if save_normalized:
+                                    Saved[start + t, channel] = X[start + t, channel]
+                        for m in T.unroll(count):
+                            for c in T.Parallel(block):
+                                channel = tile * block + c
+                                if channel < channels:
+                                    Y[m, start + t, channel] = current[c] + (
+                                        previous[c] - current[c]
+                                    ) * T.cast(Mix[m, channel], "float32")
+                        for c in T.Parallel(block):
+                            channel = tile * block + c
+                            if channel < channels:
+                                previous[c] = current[c]
+                        if t < length and (per_token or t + 1 == length):
+                            dst = Destinations[seq, t if per_token else 0]
+                            for c in T.Parallel(block):
+                                channel = tile * block + c
+                                if channel < channels:
+                                    Pool[dst, channel] = X[start + t, channel]
+            if fill_inactive:
+                first = T.if_then_else(Status[0] == 0, Status[1], 0)
+                for offset in T.serial(T.ceildiv(rows - first, batch)):
+                    row = first + offset * batch + seq
+                    if row < rows:
+                        for c in T.Parallel(block):
+                            channel = tile * block + c
+                            if channel < channels:
+                                Res[row, channel] = T.float32(float("nan"))
+                        for m in T.unroll(count):
+                            for c in T.Parallel(block):
+                                channel = tile * block + c
+                                if channel < channels:
+                                    Y[m, row, channel] = T.float32(float("nan"))
+
+    return kernel
+
+
+@torch.no_grad()
+def speculative_tokenshift(x, res, mixes, cu, pool, plan, *, save_normalized=None, fill_inactive=False):
+    mixes = _pack_mixes(x, mixes)
+    output = x.new_empty((mixes.shape[0], *x.shape))
+    _speculative_forward(
+        x.shape[1], mixes.shape[0], plan.destinations.shape[1], save_normalized is not None, fill_inactive,
+    )(x, res, mixes, cu, pool, plan.sources, plan.destinations, plan.lengths, plan.status,
+      x[:0] if save_normalized is None else save_normalized, output)
+    return tuple(output.unbind(0))
+
+
 @tilelang.jit(pass_configs={"tl.enable_fast_math": False}, out_idx=[6, 7, 8], compile_flags=["--fmad=false"])
 def _backward(
     channels: int, count: int, index_dtype: str, block: int = 256,

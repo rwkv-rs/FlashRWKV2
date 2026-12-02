@@ -1,6 +1,6 @@
 # FlashRWKV2 Kernel API Reference
 
-Complete, source-verified API reference for every public operator exported by `flashrwkv2` (root flat exports) and `flashrwkv2.mtp`.
+Complete, source-verified API reference for every public operator exported by `flashrwkv2`.
 
 All root-exported operators can be imported directly from `flashrwkv2` (e.g., `flashrwkv2.pretrain_tmix_wkv7_recurrent_bf16`) or from their owning submodule.
 
@@ -11,6 +11,7 @@ All root-exported operators can be imported directly from `flashrwkv2` (e.g., `f
 - [State and Packed Metadata](#state-and-packed-metadata)
   - [WKV7 State Handles](#wkv7-state-handles)
   - [Packed Metadata Tickets](#packed-metadata-tickets)
+  - [Speculative State Modes](#speculative-state-modes)
 - [Inference Operators](#inference)
   - [Embedding LN0](#infer_embedding_ln0_forward_varlen)
   - [TMix PostNorm + TokenShift](#infer_tmix_postnorm_tokenshift_forward_varlen)
@@ -21,11 +22,11 @@ All root-exported operators can be imported directly from `flashrwkv2` (e.g., `f
   - [FP8 E4M3 TMix Readout](#infer_tmix_readout_wfp8e4m3_abf16_forward_varlen--infer_tmix_readout_wfp8e4m3_afp8e4m3_forward_varlen)
   - [CMix (ChannelMix)](#infer_cmix_forward_varlen)
   - [CMix PostNorm + TokenShift + Router](#infer_cmix_postnorm_tokenshift_forward_varlen)
+  - [CMix ROSA token IDs](#infer_cmix_rosa_forward_varlen)
   - [CMix DeepEmbed and ROSA](#infer_cmix_deepembed_rosa_forward_varlen)
   - [Final PostNorm](#infer_post_norm_output_forward_varlen)
   - [LM Head Linear](#infer_head_linear_all_forward_varlen)
   - [Sampling](#setup_sampling_states--infer_sampling_forward_varlen)
-  - [LightMTP DraftLoop](#lightmtp-draftloop)
 - [Training Operators](#training)
   - [TMix TokenShift](#pretrain_tmix_tokenshift_bf16)
   - [TMix WKV Prepare](#pretrain_tmix_wkv_prepare_bf16)
@@ -35,6 +36,7 @@ All root-exported operators can be imported directly from `flashrwkv2` (e.g., `f
   - [TMix Readout](#pretrain_tmix_readout_bf16)
   - [CMix (ChannelMix)](#pretrain_cmix_bf16)
   - [CMix TokenShift](#pretrain_cmix_tokenshift_bf16)
+  - [CMix ROSA token IDs](#pretrain_cmix_rosa_forward)
   - [CMix DeepEmbed and ROSA](#pretrain_cmix_deepembed_rosa_bf16)
   - [LM Head Linear](#pretrain_head_linear_bf16)
   - [Chunked LM Head Cross-Entropy](#pretrain_head_ce_bf16)
@@ -165,6 +167,9 @@ prepare_tmix_wkv7_recurrent_metadata(
     max_seqlen_capacity: int | None = None,
     num_active_tokens: torch.Tensor | None = None,
     num_active_sequences: torch.Tensor | None = None,
+    spec_state_indices: torch.Tensor | None = None,
+    prev_accepted_idx: torch.Tensor | None = None,
+    seq_accepted_lens: torch.Tensor | None = None,
 ) -> object
 ```
 
@@ -175,13 +180,30 @@ Creates a validated metadata ticket shared across all stateful operators in a fo
 | **Static eager** | `state_pool_size`, `total_tokens` (optional `max_seqlen`) | Validates bounds (`cu_seqlens` contiguous CUDA `int32 [B+1]` spanning `[0, total_tokens]`, `state_indices` unique in `[0, state_pool_size)`), snapshots buffers, and verifies identity/version/shape/stream on reuse. |
 | **Live CUDA Graph** | `state_pool_size`, `token_capacity`, `sequence_capacity`, `max_seqlen_capacity`, `num_active_tokens` (1-element CUDA `int32`), `num_active_sequences` (1-element CUDA `int32`) | Keeps metadata and active counts live on device. Validates the active prefix and sorts active rows by descending length on every replay (outputs remain in input order). |
 
-- **Live safety guarantees**: Zero-active warmup and invalid metadata never mutate any state pool. Inactive output rows (`row >= num_active_tokens`) receive `NaN` and must not be consumed downstream.
+- **Speculative plans.** Pass the optional [speculative state arguments](#speculative-state-modes) to prepare one plan for all layers in the forward. Pass only `validated_metadata=ticket` to the layer operators. If you pass the speculative arguments directly to the layers with a shared ticket, the first layer prepares the plan and the following layers reuse it. Prepare a new ticket for each eager forward. During CUDA Graph capture, prepare the ticket inside the graph so replay reads the current metadata buffers and validates them once per forward.
+- **Live safety.** Zero-active warmup and invalid metadata leave all state pools untouched. Invalid runtime metadata produces a nonzero error status with zero active tokens and sequences. Inactive rows receive the operator's padding values, including NaNs for WKV7 and TokenShift, zero routing weights and indices, and `-1` for ROSA. Correcting the metadata allows a valid replay on the same CUDA context.
 
 ---
 
+### Speculative State Modes
+
+WKV7 FP16 and FP32, TMix PostNorm + TokenShift, both CMix inference paths with TokenShift, and CMix ROSA accept these optional arguments. They work with static or live metadata. Use contiguous CUDA int32 tensors on the state device, with `B = state_indices.numel()`.
+
+| Argument | Shape | Meaning |
+| --- | --- | --- |
+| `spec_state_indices` | `[B, W]`, `1 <= W <= 8` | Candidate slots in token order. |
+| `prev_accepted_idx` | `[B]` | Column in each candidate row containing the starting state. Pass these two arguments together. |
+| `seq_accepted_lens` | `[B]` | Number of tokens to commit from the beginning of each packed sequence. |
+
+**Multi-slot verify.** Row `b` starts at the slot `spec_state_indices[b, prev_accepted_idx[b]]`. When `W > 1` and column 1 is nonnegative, its length must be in `[1, W]` and the post-token state goes to the corresponding candidate slot. Otherwise the row can have any length allowed by the packed metadata ticket and its final state goes to column 0. A row may overwrite its own source slot. Each written slot must be unique across active rows, and other rows may share a source slot when that slot is read-only. The original `state_indices` still participates in the packed metadata contract.
+
+**Accepted-prefix commit.** Row `b` uses `state_indices[b]` and advances it by `seq_accepted_lens[b]` tokens. A zero count leaves the slot unchanged. Outputs beyond the accepted prefix are zero for WKV7 and carry `-1` for ROSA. TokenShift can emit the entire row. Accepted lengths and multi-slot verify are mutually exclusive, and both require `save=False` for WKV7.
+
+WKV7 replays any pending FP16 DeltaLog records before processing a row and clears the log phase for each written slot. TokenShift stores the normalized BF16 row at each committed position. Validation masks inactive rows and checks the active speculative values once per forward when layers share a ticket. Invalid static eager speculative values raise `ValueError`.
+
 ## Inference
 
-The public TMix inference pipeline is fixed as `tokenshift → wkv_prepare → wkv7 → readout`, followed by `cmix`, `post_norm`, `head`, and `sampling` / `mtp`.
+The public TMix inference pipeline is fixed as `tokenshift → wkv_prepare → wkv7 → readout`, followed by `cmix`, `post_norm`, `head`, and `sampling`.
 
 ### `infer_embedding_ln0_forward_varlen`
 
@@ -229,6 +251,9 @@ infer_tmix_postnorm_tokenshift_forward_varlen(
     eps: float = 1e-05,
     validated_metadata: object | None = None,
     save_normalized: torch.Tensor | None = None,
+    spec_state_indices: torch.Tensor | None = None,
+    prev_accepted_idx: torch.Tensor | None = None,
+    seq_accepted_lens: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]
 ```
 
@@ -244,7 +269,7 @@ Fuses `res_out = bf16(x + res)`, FP32-statistics LayerNorm, and six-way TokenShi
 | `state_indices` | `[B]` | `int32` | Unique slot indices into `shift_state_pool`. |
 | `max_seqlen` | `int \| None` | — | Optional upper bound on sequence length. |
 | `validated_metadata` | `object \| None` | — | Optional ticket from `prepare_tmix_wkv7_recurrent_metadata`. |
-| `save_normalized` | `[N, C]` or `None` | `bfloat16` | Optional non-aliasing buffer receiving each active token's post-LN shift state (for MTP rewind). |
+| `save_normalized` | `[N, C]` or `None` | `bfloat16` | Optional non-aliasing buffer receiving each active token's post-LN shift state. |
 
 - **Returns** (7-tuple of `bfloat16 [N, C]`): `(res_out, r, w, k, v, a, g)`.
 
@@ -350,6 +375,9 @@ infer_tmix_wkv7_recurrent_fp16_forward_varlen(
     save: bool = False,
     boundaries: torch.Tensor | None = None,
     checkpoint_interval: int = 16,
+    spec_state_indices: torch.Tensor | None = None,
+    prev_accepted_idx: torch.Tensor | None = None,
+    seq_accepted_lens: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor | None, torch.Tensor] | None
 
 infer_tmix_wkv7_recurrent_fp32io16_forward_varlen(
@@ -370,6 +398,9 @@ infer_tmix_wkv7_recurrent_fp32io16_forward_varlen(
     save: bool = False,
     boundaries: torch.Tensor | None = None,
     checkpoint_interval: int = 16,
+    spec_state_indices: torch.Tensor | None = None,
+    prev_accepted_idx: torch.Tensor | None = None,
+    seq_accepted_lens: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor | None, torch.Tensor] | None
 ```
 
@@ -394,12 +425,7 @@ infer_tmix_wkv7_recurrent_fp32io16_forward_varlen(
   - `save=False` returns the BF16 output `[N, H, D]`, or `None` when `r=None`.
   - `save=True` returns `(output, boundaries)`. The first item is `None` when `r=None`. For sequence `i` with `start = cu_seqlens[i]`, token offset `j` divisible by `S` stores the **pre-token** state at `boundaries[start // S + i + j // S]`. Live graph replays only write active checkpoints.
 
-For memory-bounded MTP verification, bind a single-layer `scratch_S` pool and reuse it across layers. Copy each layer's active main slots to scratch and verify the full draft with `save=False`. Once acceptance is known, pack each sequence's first `accepted_b + 1` verified inputs and run the same recurrence on that layer's main pool with `r=None, save=False`. Commit keeps the same recurrence, per-token state rounding and DeltaLog semantics as ordinary decode. TMix and CMix shift states are committed separately.
-
-> **MTP Verifier Rewind (`checkpoint_interval=1`)**: If `m` out of `L` verified tokens are accepted for sequence `i`:
-> - `m == 0`: restore WKV from `boundaries[start + i]`; restore TMix/CMix shift states from before the verifier step.
-> - `0 < m < L`: restore WKV from `boundaries[start + i + m]`; restore TMix/CMix shift states from `save_normalized[start + m - 1]`.
-> - `m == L`: keep the updated state pools.
+Both precisions support the [speculative state modes](#speculative-state-modes), including state-only updates with `r=None`.
 
 ---
 
@@ -479,6 +505,9 @@ infer_cmix_forward_varlen(
     key_use_nora: bool = False,
     value_use_nora: bool = False,
     save_normalized: torch.Tensor | None = None,
+    spec_state_indices: torch.Tensor | None = None,
+    prev_accepted_idx: torch.Tensor | None = None,
+    seq_accepted_lens: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]
 ```
 
@@ -505,6 +534,7 @@ infer_cmix_postnorm_tokenshift_forward_varlen(
     e_score_correction_bias=None, routed_scaling_factor=1.0, norm_topk_prob=True,
     max_seqlen=None, eps=1e-5, validated_metadata=None, save_normalized=None,
     quantize_fp8=False,
+    spec_state_indices=None, prev_accepted_idx=None, seq_accepted_lens=None,
 )
 ```
 
@@ -524,6 +554,28 @@ Applies `res` addition, post-attention LN, and one-way TokenShift to packed RWKV
 Returns `(res_out, normed, flat, topk_weights, topk_indices, flat_fp8, flat_scale)`. The first three tensors are BF16 `[N, C]`. Routing weights are FP32 `[N, top_k]` and expert indices are int64 `[N, top_k]` in descending corrected-score order. Ties prefer lower expert indices. With `quantize_fp8=True`, the last two tensors are E4M3 `[N, C]` and FP32 `[N, 1]`. Both are `None` by default.
 
 With a live ticket, inactive rows carry NaNs in the BF16 outputs, zero routing weights, and expert index `0`. When FP8 output is enabled, inactive rows carry zero E4M3 values and a finite positive scale of `1e-12 / 448`. An invalid live ticket applies the same padding to all rows. Only valid active rows update the state pool and the optional `save_normalized` buffer.
+
+### `infer_cmix_rosa_forward_varlen`
+
+```python
+prepare_cmix_rosa_state(max_slots, max_seqlen, *, device="cuda")
+infer_cmix_rosa_forward_varlen(
+    input_ids, *, state, cu_seqlens, state_indices, max_seqlen=None,
+    validated_metadata=None, spec_state_indices=None, prev_accepted_idx=None,
+    seq_accepted_lens=None, commit=True,
+) -> torch.Tensor
+```
+
+Returns CUDA int64 `[N]` successor IDs from contiguous CUDA int32 or int64 `input_ids[N]`. At each token, ROSA finds the longest suffix that ends at an earlier position in the same sequence. Ties favor the most recent endpoint. It returns the token after that endpoint, or `-1` when no earlier suffix matches.
+
+The state handle owns CUDA int32 `tokens[slots, capacity]` and `lengths[slots]`. Inference IDs stored in the history must fit in int32. The capacity passed to `prepare_cmix_rosa_state` includes committed history plus the new tokens processed by inference. The optional `max_seqlen` passed to inference describes the packed input chunk as in the metadata ticket.
+
+Standard inference appends the input tokens and commits their lengths. With `commit=False`, it stages the tokens without changing lengths. The two [speculative state modes](#speculative-state-modes) require `commit=True` and commit their selected state directly. Inactive graph padding returns `-1`.
+
+- `state.memory_layout` reports the per-slot token and length storage, private and fixed workspace bytes, and total allocation.
+- `state.reset_slots_(indices)` clears the selected lengths.
+- `state.copy_slots_(source, source_indices, destination_indices, *, validated_metadata=None)` copies committed prefixes between pools with the same sequence capacity. A live ticket limits the copy to active rows. In-place copies support overlapping source and destination sets.
+- `state.advance_slots_(indices, delta_lengths, *, num_active_sequences=None)` adjusts committed lengths in place. A positive delta commits staged tokens, and a negative delta rewinds to an earlier prefix. The resulting lengths must be within `[0, capacity]`.
 
 ### `infer_cmix_deepembed_rosa_forward_varlen`
 
@@ -635,60 +687,6 @@ penalty-adjusted log-softmax. Caller-masked entries in greedy rows have
 `-inf` log-probability, with a uniform distribution if all entries are masked.
 Inactive rows and batches with invalid metadata return token ID `-1` and
 `-inf` throughout the corresponding log-probability rows.
-
----
-
-### LightMTP `DraftLoop`
-
-Imported from `flashrwkv2.mtp`:
-
-```python
-from flashrwkv2.mtp import DraftLoop
-
-DraftLoop(
-    state: Mapping[str, torch.Tensor],
-    lm_head_weight: torch.Tensor,
-    *,
-    depth: int,
-    eps: float = 1e-05,
-    lora_a: torch.Tensor | None = None,
-    lora_b: torch.Tensor | None = None,
-    lora_scale: float = 1.0,
-    use_nora: bool = False,
-)
-DraftLoop.from_state_dict(
-    state: Mapping[str, torch.Tensor],
-    lm_head_weight: torch.Tensor,
-    *,
-    depth: int,
-    eps: float = 1e-05,
-    lora_a: torch.Tensor | None = None,
-    lora_b: torch.Tensor | None = None,
-    lora_scale: float = 1.0,
-    use_nora: bool = False,
-) -> DraftLoop
-```
-
-Batched LightMTP speculative drafting supports eager execution and independent CUDA Graphs for each captured batch size.
-
-Use the canonical `mtp.*` keys or replace `mtp.` with `block.` for an existing sidecar. Required weights must share one prefix. If a mapping has both forms, a complete legacy sidecar takes precedence. The block weights convert to contiguous BF16 on `lm_head_weight.device`.
-
-| Key | Shape |
-| --- | --- |
-| `mtp.proj.weight` | `[C, 2 * C]` |
-| `mtp.gate.weight`, `mtp.up.weight` | `[F, C]` |
-| `mtp.down.weight` | `[C, F]` |
-| `mtp.norm_{e,h,mlp,out}.{weight,bias}` | `[C]` |
-
-`lm_head_weight` has shape `[V, C]` and reuses its storage when already contiguous CUDA BF16. The optional LoRA/NoRA arguments follow `infer_head_linear_all_forward_varlen`. Each step uses its FP32 `[B, V]` logits for argmax and releases them before the next step. Only the `[B, depth]` IDs accumulate across steps.
-
-| Method | Signature | Semantics |
-| --- | --- | --- |
-| `forward` | `(hidden, token_ids, embed) -> int64 [B, depth]` | Eagerly drafts from CUDA BF16 `hidden[B, C]` and CUDA int64 `token_ids[B]`, with `B >= 1`. For `B=1`, `hidden[C]` and scalar `token_ids` also work. The embedding callable maps CUDA int64 `[B]` to CUDA BF16 `[B, C]`. |
-| `capture` | `(embed, batch_size=1) -> None` | Warms up and captures a CUDA Graph for that batch size and embedding. Capture again after moving devices or loading module weights. |
-| `replay` | `(hidden, token_ids) -> int64 [B, depth]` | Stages inputs and replays the graph captured for their batch size on the current stream. |
-
-Calls to `forward` and `replay` reuse the same output tensor for a given batch size. Call `.clone()` to retain the result across calls of that size and invoke each instance serially.
 
 ---
 
@@ -919,6 +917,14 @@ Produces the mixed input to routed and shared experts. The shift computes `bf16(
 - `initial_shift` is optional contiguous CUDA BF16 `[B, C]` and defaults to zero. The result has the shape of `x`. With `return_final_state=True` the operator returns `(mixed, final_shift)`, where `final_shift` contains the last input of each sequence and carries the initial state through empty sequences.
 
 ---
+
+### `pretrain_cmix_rosa_forward`
+
+```python
+pretrain_cmix_rosa_forward(input_ids, *, cu_seqlens=None) -> torch.Tensor
+```
+
+Computes exact ROSA successor IDs for CUDA int32 or int64 input. Pass dense `[B, T]` input for independent sequences, or packed `[N]` or `[1, N]` input with CUDA int32 `cu_seqlens[B + 1]`. The CUDA int64 result has the same shape as the input.
 
 ### `pretrain_cmix_deepembed_rosa_bf16`
 

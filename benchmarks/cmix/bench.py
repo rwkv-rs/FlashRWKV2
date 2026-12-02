@@ -31,6 +31,46 @@ def _torch_linear(x, weight, a=None, b=None):
     return output
 
 
+def benchmark_rosa(args):
+    from flashrwkv2.cmix import infer_cmix_rosa_forward_varlen, prepare_cmix_rosa_state, pretrain_cmix_rosa_forward
+
+    batch, length = args.batch, args.seqlen
+    period = 13
+    positions = torch.arange(length + 1, device="cuda", dtype=torch.int32)
+    ids = (positions[:-1] % period).repeat(batch, 1)
+    expected = torch.where(positions[:-1] < period, -1, (positions[:-1] + 1) % period).long()
+    slots = torch.arange(batch, device="cuda", dtype=torch.int32)
+    bounds = torch.arange(batch + 1, device="cuda", dtype=torch.int32)
+    state = prepare_cmix_rosa_state(batch, length + 1)
+    next_ids = (positions[-1:] % period).expand(batch).contiguous()
+    infer_cmix_rosa_forward_varlen(ids.flatten(), state=state, cu_seqlens=bounds * length, state_indices=slots)
+    ticket = prepare_tmix_wkv7_recurrent_metadata(
+        bounds, slots, total_tokens=batch, state_pool_size=batch, max_seqlen=1,
+    )
+
+    def pretrain():
+        return pretrain_cmix_rosa_forward(ids)
+
+    def decode():
+        return infer_cmix_rosa_forward_varlen(
+            next_ids, state=state, cu_seqlens=bounds, state_indices=slots, validated_metadata=ticket, commit=False,
+        )
+
+    expected_next = -1 if length < period else (length + 1) % period
+    assert torch.equal(pretrain(), expected.expand_as(ids))
+    assert torch.equal(decode(), next_ids.new_full((batch,), expected_next, dtype=torch.int64))
+    timing = dict(warmup=5, batches=5, launches_per_batch=32, timing_mode=args.timing_mode)
+    return {
+        "operator": "rosa",
+        "gpu": torch.cuda.get_device_name(),
+        "batch": batch,
+        "seqlen": length,
+        "period": period,
+        "pretrain": measure_cuda(pretrain, **timing),
+        "decode": measure_cuda(decode, **timing),
+    }
+
+
 def benchmark_rwkv7s(args):
     from flashrwkv2.cmix import (
         pretrain_cmix_deepembed_rosa_bf16,
@@ -499,7 +539,7 @@ def main():
         "--operator",
         choices=(
             "infer", "pretrain", "stateful", "torch",
-            "postnorm-tokenshift", "deepembed-rosa", "pretrain-tokenshift", "pretrain-deepembed-rosa",
+            "postnorm-tokenshift", "deepembed-rosa", "pretrain-tokenshift", "pretrain-deepembed-rosa", "rosa",
         ),
         default="infer",
     )
@@ -542,6 +582,11 @@ def main():
             matmul.allow_tf32 = args.matmul_precision == "tf32"
     if args.timing_mode == "graph":
         torch.cuda.set_stream(torch.cuda.Stream())
+    if args.operator == "rosa":
+        if args.implementation != "tilelang" or args.backward or args.tune or args.adapter_rank or args.sweep:
+            parser.error("the ROSA token-ID benchmark requires TileLang forward")
+        print(json.dumps(benchmark_rosa(args)))
+        return
     if rwkv7s:
         print(json.dumps(benchmark_rwkv7s(args)))
         return

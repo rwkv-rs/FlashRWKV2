@@ -1,6 +1,6 @@
 # Quickstart & Recipes
 
-This guide walks through the most common **FlashRWKV2** integration patterns: training a full RWKV-7 block, LoRA/NoRA fine-tuning, RL rollout & infinite-context training, LightMTP speculative decoding, and running benchmarks.
+This guide walks through the most common **FlashRWKV2** integration patterns: training a full RWKV-7 block, LoRA/NoRA fine-tuning, RL rollout & infinite-context training, speculative verification, and running benchmarks.
 
 ---
 
@@ -185,34 +185,9 @@ Unselected slots in `state_pool` are preserved unmodified, and gradients flow th
 
 ---
 
-## 5. LightMTP Speculative Decoding
+## 5. Speculative Verification
 
-### Drafting (`DraftLoop`)
-
-```python
-from flashrwkv2.mtp import DraftLoop
-
-# sidecar_weights holds `block.proj.weight`, `block.gate/up/down.weight`,
-# and `block.norm_{e,h,mlp,out}.{weight,bias}`.
-loop = DraftLoop.from_state_dict(sidecar_weights, lm_head_weight, depth=4, eps=1e-5)
-
-# Eager call (returns a reused [1, depth] int64 buffer — clone if retaining across calls)
-draft_ids = loop(hidden, token_ids, embed).clone()
-
-# CUDA Graph capture & replay
-loop.capture(embed)
-draft_ids = loop.replay(hidden, token_ids)
-```
-
-### Verifier State Export & Rewind
-
-Run the target model verifier with `save=True, checkpoint_interval=1` on WKV and `save_normalized=<buffer>` on TMix TokenShift and CMix. For sequence `i` starting at `start = cu_seqlens[i]` with length `L`, if `m` verified tokens are accepted:
-
-- **`m == 0`**: Restore WKV state from `boundaries[start + i]` and restore TMix/CMix shift states from before the verifier call.
-- **`0 < m < L`**: Restore WKV state from `boundaries[start + i + m]` and restore TMix/CMix shift states from `save_normalized[start + m - 1]`.
-- **`m == L`**: Keep the state pools updated in place by the operators.
-
----
+See [speculative state modes](../kernel_api.md#speculative-state-modes) for multi-slot verify and accepted-prefix commits.
 
 ## 6. Running Tests & Benchmarks
 
