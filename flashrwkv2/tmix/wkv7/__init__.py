@@ -146,7 +146,7 @@ class _TmixWkv7RecurrentState:
         return self
 
     def _copy_live_slots(self, source, src, dst, ticket):
-        from ..._internal.state import gather_state
+        from ..._internal.state import checked_status, gather_state
         from .tilelang import _copy_recurrent_slots
 
         if not hasattr(ticket, "_is_graph") or not ticket._is_graph():
@@ -165,8 +165,7 @@ class _TmixWkv7RecurrentState:
             (~active | ((src >= 0) & (src < source_pool.shape[0]) & (dst >= 0) & (dst < pool.shape[0]))).all()
             & (~active[1:] | (ordered[1:] != ordered[:-1])).all()
         )
-        torch._assert_async(valid, "active state indices must be in range with unique destinations")
-        status = torch.where(valid, status, 0)
+        status = checked_status(status, valid, "active state indices must be in range with unique destinations", live=True)
         source._drain(src, status)
 
         # Stage overlapping pools before writing so all reads see the original slots.
@@ -224,6 +223,65 @@ def prepare_tmix_wkv7_recurrent_fp16_state_from_tensor(state: torch.Tensor) -> _
     return _TmixWkv7RecurrentState(state)
 
 
+class _RecurrentMetadata:
+    """Keep speculative resolution alongside a same-stream packed metadata ticket."""
+
+    __slots__ = ("_cache", "_native", "_pool_size", "_prepared_inputs")
+
+    def __init__(self, native, pool_size, spec, previous, accepted):
+        self._native = native
+        self._pool_size = pool_size
+        self._prepared_inputs = (spec, previous, accepted)
+        self._cache = None
+        self._speculative_plan()
+
+    def __getattr__(self, name):
+        return getattr(self._native, name)
+
+    def _base_status(self):
+        return self._native._status()
+
+    def _status(self):
+        return self._base_status() if self._cache is None else self._cache[2].status
+
+    _active_status = _status
+
+    def _has_prepared_speculation(self):
+        return any(value is not None for value in self._prepared_inputs)
+
+    def _speculative_plan(self, spec=None, previous=None, accepted=None, *, save=False):
+        inputs = (spec, previous, accepted)
+        if all(value is None for value in inputs):
+            inputs = self._prepared_inputs
+        if all(value is None for value in inputs):
+            return None
+        if save:
+            raise ValueError("speculative state modes and save=True are mutually exclusive")
+        from ..._internal.state import speculative_state_plan
+
+        def identity(tensor):
+            if tensor is None:
+                return None
+            if not isinstance(tensor, torch.Tensor):
+                raise ValueError("speculative state arguments must be CUDA int32 tensors")
+            version = None if tensor.is_inference() else tensor._version
+            return tensor.data_ptr(), tensor.shape, tensor.stride(), tensor.dtype, tensor.device, version
+
+        indices = self._native._state_indices_snapshot()
+        key = (
+            self._pool_size, torch.cuda.current_stream(indices.device),
+            torch.cuda.is_current_stream_capturing(), *(identity(tensor) for tensor in inputs),
+        )
+        if self._cache is None or self._cache[0] != key:
+            plan = speculative_state_plan(
+                self._native._query_start_loc_snapshot(), indices, self._base_status(), self._pool_size,
+                *inputs, live=self._native._is_graph(),
+            )
+            # Hold the inputs so their pointers cannot be recycled while the plan is cached.
+            self._cache = (key, inputs, plan)
+        return self._cache[2]
+
+
 def prepare_tmix_wkv7_recurrent_metadata(
     cu_seqlens: torch.Tensor,
     state_indices: torch.Tensor,
@@ -236,6 +294,9 @@ def prepare_tmix_wkv7_recurrent_metadata(
     max_seqlen_capacity: int | None = None,
     num_active_tokens: torch.Tensor | None = None,
     num_active_sequences: torch.Tensor | None = None,
+    spec_state_indices: torch.Tensor | None = None,
+    prev_accepted_idx: torch.Tensor | None = None,
+    seq_accepted_lens: torch.Tensor | None = None,
 ) -> object:
     """Create a static eager ticket (``total_tokens``) or a live CUDA Graph capacity ticket."""
     if not isinstance(cu_seqlens, torch.Tensor):
@@ -264,14 +325,16 @@ def prepare_tmix_wkv7_recurrent_metadata(
                 or value.device != cu_seqlens.device
             ):
                 raise ValueError(f"{name} must be a one-element contiguous CUDA int32 tensor")
-        return _extension().prepare_tmix_wkv7_recurrent_graph_metadata(
+        native = _extension().prepare_tmix_wkv7_recurrent_graph_metadata(
             cu_seqlens, state_indices, num_active_tokens, num_active_sequences, tok_cap, seq_cap, pool_size, max_cap,
         )
-    if total_tokens is None:
-        raise ValueError("total_tokens is required for static recurrent metadata")
-    return _extension().prepare_tmix_wkv7_recurrent_metadata(
-        cu_seqlens, state_indices, total_tokens, state_pool_size, -1 if max_seqlen is None else int(max_seqlen),
-    )
+    else:
+        if total_tokens is None:
+            raise ValueError("total_tokens is required for static recurrent metadata")
+        native = _extension().prepare_tmix_wkv7_recurrent_metadata(
+            cu_seqlens, state_indices, total_tokens, state_pool_size, -1 if max_seqlen is None else int(max_seqlen),
+        )
+    return _RecurrentMetadata(native, state_pool_size, spec_state_indices, prev_accepted_idx, seq_accepted_lens)
 
 
 def _validate_launch_max_seqlen(max_seqlen: int | None) -> int:
@@ -282,6 +345,7 @@ def _infer_forward_varlen(
     r, decay_logits, k, v, a, b, *,
     state, cu_seqlens, state_indices, scale=1.0, decay_bias=None,
     max_seqlen=None, validated_metadata=None, state_dtype, save, boundaries, checkpoint_interval,
+    spec_state_indices, prev_accepted_idx, seq_accepted_lens,
 ):
     """Launch indexed recurrence with the requested state storage precision."""
     from .tilelang import _infer_recurrent
@@ -301,19 +365,22 @@ def _infer_forward_varlen(
         cu_seqlens, state_indices, geometry.shape[0], state._state_pool.shape[0], _validate_launch_max_seqlen(max_seqlen),
     )
     cu_seqlens, state_indices, status = (
-        ticket._query_start_loc_snapshot(), ticket._state_indices_snapshot(), ticket._status(),
+        ticket._query_start_loc_snapshot(), ticket._state_indices_snapshot(), ticket._base_status(),
     )
     batch = state_indices.numel()
     # The device chooses append or writeback independently for each physical slot.
     delta = state._delta if state._state_pool.shape[0] >= 16 else None
-    append = not save and delta is not None and batch >= 16
+    speculative = ticket._speculative_plan(spec_state_indices, prev_accepted_idx, seq_accepted_lens, save=save)
+    if speculative is not None:
+        delta = state._delta
+    append = speculative is None and not save and delta is not None and batch >= 16
     if append and geometry.shape[1] == 40 and batch > 64:
         append = torch.cuda.get_device_capability(geometry.device) == (12, 0)
     return _infer_recurrent(
         r, decay_logits, k, v, a, b, state._state_pool, cu_seqlens, state_indices, status,
         scale=scale, decay_bias=decay_bias, row_order=ticket._row_order(),
         delta_buffers=delta, append_log=append, save=save, boundaries=boundaries,
-        checkpoint_interval=checkpoint_interval,
+        checkpoint_interval=checkpoint_interval, speculative=speculative,
     )
 
 
@@ -326,12 +393,16 @@ def infer_tmix_wkv7_recurrent_fp32io16_forward_varlen(
     scale: float = 1.0, decay_bias: torch.Tensor | None = None, max_seqlen: int | None = None,
     validated_metadata: object | None = None, save: bool = False, boundaries: torch.Tensor | None = None,
     checkpoint_interval: int = 16,
+    spec_state_indices: torch.Tensor | None = None,
+    prev_accepted_idx: torch.Tensor | None = None,
+    seq_accepted_lens: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor | None, torch.Tensor] | None:
     """Update FP32 WKV7 state in place. Pass ``r=None`` to skip the token output."""
     return _infer_forward_varlen(
         r, decay_logits, k, v, a, b, state=state, cu_seqlens=cu_seqlens, state_indices=state_indices,
         scale=scale, decay_bias=decay_bias, max_seqlen=max_seqlen, validated_metadata=validated_metadata,
         state_dtype=torch.float32, save=save, boundaries=boundaries, checkpoint_interval=checkpoint_interval,
+        spec_state_indices=spec_state_indices, prev_accepted_idx=prev_accepted_idx, seq_accepted_lens=seq_accepted_lens,
     )
 
 
@@ -344,12 +415,16 @@ def infer_tmix_wkv7_recurrent_fp16_forward_varlen(
     scale: float = 1.0, decay_bias: torch.Tensor | None = None, max_seqlen: int | None = None,
     validated_metadata: object | None = None, save: bool = False, boundaries: torch.Tensor | None = None,
     checkpoint_interval: int = 16,
+    spec_state_indices: torch.Tensor | None = None,
+    prev_accepted_idx: torch.Tensor | None = None,
+    seq_accepted_lens: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor | None, torch.Tensor] | None:
     """Update FP16 WKV7 state with per-token rounding. Pass ``r=None`` to skip the token output."""
     return _infer_forward_varlen(
         r, decay_logits, k, v, a, b, state=state, cu_seqlens=cu_seqlens, state_indices=state_indices,
         scale=scale, decay_bias=decay_bias, max_seqlen=max_seqlen, validated_metadata=validated_metadata,
         state_dtype=torch.float16, save=save, boundaries=boundaries, checkpoint_interval=checkpoint_interval,
+        spec_state_indices=spec_state_indices, prev_accepted_idx=prev_accepted_idx, seq_accepted_lens=seq_accepted_lens,
     )
 
 

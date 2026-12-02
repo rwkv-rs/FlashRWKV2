@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from itertools import accumulate
+from itertools import accumulate, chain
 
 import pytest
 import torch
@@ -1085,3 +1085,420 @@ def test_cmix_deepembed_rosa_epilogue_reference_and_graph(rows, deepembed, rosa,
     if rows == 1:
         copy = infer_cmix_deepembed_rosa_forward_varlen(routed)
         assert torch.equal(copy, routed) and copy.data_ptr() != routed.data_ptr()
+
+
+def _rosa_suffix_automaton(ids):
+    # Build the automaton offline, then replay prefix endpoints in time order.
+    # Each suffix-link ancestor remembers its most recent earlier endpoint.
+    edges, depth, links, prefixes = [{}], [0], [-1], []
+    for token in ids:
+        parent = prefixes[-1] if prefixes else 0
+        node = len(edges)
+        prefixes.append(node)
+        edges.append({})
+        depth.append(depth[parent] + 1)
+        links.append(0)
+        while parent >= 0 and token not in edges[parent]:
+            edges[parent][token] = node
+            parent = links[parent]
+        if parent < 0:
+            continue
+        target = edges[parent][token]
+        if depth[target] == depth[parent] + 1:
+            links[node] = target
+            continue
+        split = len(edges)
+        edges.append(dict(edges[target]))
+        depth.append(depth[parent] + 1)
+        links.append(links[target])
+        links[target] = links[node] = split
+        while parent >= 0 and edges[parent].get(token) == target:
+            edges[parent][token] = split
+            parent = links[parent]
+
+    last = [-1] * len(edges)
+    output = []
+    for p, node in enumerate(prefixes):
+        match = links[node]
+        while match > 0 and last[match] < 0:
+            match = links[match]
+        output.append(ids[last[match] + 1] if match > 0 else -1)
+        while node > 0:
+            last[node] = p
+            node = links[node]
+    return output
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_cmix_rosa_pretrain_and_long_history_match_suffix_automaton(dtype):
+    from flashrwkv2 import infer_cmix_rosa_forward_varlen, prepare_cmix_rosa_state, pretrain_cmix_rosa_forward
+
+    period = [5, 1, 5, 1, 2, 5, 1, 5, 1, 3, 3, 5, 1]
+    examples = [
+        (period * 631)[:8193],
+        [4] * 8193,
+        [7, 9, 7, 9, 8, 7, 9, 7, 9, 6, 7, 9, 7, 9, 5],
+        [],
+        [1_234_567_890, -50, 1_234_567_890, 1_234_567_890, -50, 30],
+    ]
+    flat = torch.tensor(list(chain.from_iterable(examples)), device="cuda", dtype=dtype)
+    cu = torch.tensor([0, *accumulate(map(len, examples))], device="cuda", dtype=torch.int32)
+    expected = flat.new_tensor(list(chain.from_iterable(map(_rosa_suffix_automaton, examples))), dtype=torch.int64)
+    for ids in (flat, flat.view(1, -1)):
+        assert torch.equal(pretrain_cmix_rosa_forward(ids, cu_seqlens=cu), expected.view_as(ids))
+    dense = flat[:2 * 8193].view(2, -1)
+    assert torch.equal(pretrain_cmix_rosa_forward(dense), expected[:dense.numel()].view_as(dense))
+    if dtype == torch.int64:
+        big_ids = flat.new_tensor([[1 << 40, 5, 1 << 40, 5, 1 << 40]])
+        assert torch.equal(pretrain_cmix_rosa_forward(big_ids), big_ids.new_tensor([[-1, -1, 5, 1 << 40, 5]]))
+
+    state = prepare_cmix_rosa_state(2, 8193)
+    slots = cu.new_tensor([1, 0])
+    for start, end in ((0, 513), (513, 8190), (8190, 8193)):
+        chunk = dense[:, start:end].contiguous()
+        bounds = cu.new_tensor([0, end - start, chunk.numel()])
+        output = infer_cmix_rosa_forward_varlen(chunk.flatten(), state=state, cu_seqlens=bounds, state_indices=slots)
+        assert torch.equal(output.view_as(chunk), expected[:dense.numel()].view_as(dense)[:, start:end])
+    assert torch.equal(state.tokens[slots.long()], dense)
+    assert state.lengths.tolist() == [8193, 8193]
+
+
+@pytest.mark.cuda_graph
+@pytest.mark.parametrize("mode", ["verify", "prefix", "probe"])
+def test_cmix_rosa_state_modes_and_live_graph(mode):
+    from flashrwkv2 import infer_cmix_rosa_forward_varlen, prepare_cmix_rosa_state
+
+    state = prepare_cmix_rosa_state(8, 64)
+    indices = torch.tensor([0, 4, -1], device="cuda", dtype=torch.int32)
+    histories = [[1, 2, 1, 1, 2, 3], [1, 1, 2, 2, 1], [2, 1, 1, 2, 1], [3, 3], [4, 4, 5], [5, 4, 4]]
+    history_ids = indices.new_tensor(list(chain.from_iterable(histories)))
+    history_cu = indices.new_tensor([0, *accumulate(map(len, histories))])
+    history_slots = torch.arange(6, device="cuda", dtype=torch.int32)
+    infer_cmix_rosa_forward_varlen(history_ids, state=state, cu_seqlens=history_cu, state_indices=history_slots)
+    initial_tokens, initial_lengths = state.tokens.clone(), state.lengths.clone()
+    assert state.memory_layout == dict(
+        base_bytes_per_slot=65 * 4, private_bytes_per_slot=0, bytes_per_slot=65 * 4,
+        fixed_workspace_nbytes=0, total_nbytes=8 * 65 * 4,
+    )
+
+    other = prepare_cmix_rosa_state(8, 64)
+    other.copy_slots_(state, history_slots, history_slots)
+    other.copy_slots_(other, indices.new_tensor([0, 4]), indices.new_tensor([4, 0]))
+    assert other.lengths[[0, 4]].tolist() == [len(histories[4]), len(histories[0])]
+    assert other.tokens[0, :len(histories[4])].tolist() == histories[4]
+    assert other.tokens[4, :len(histories[0])].tolist() == histories[0]
+    other.reset_slots_(history_slots)
+    assert (other.lengths == 0).all()
+
+    new = [[1, 2, 1], [4, 5, 4, 4, 5]]
+    ids = indices.new_tensor(list(chain.from_iterable(new)) + [0, 0]).long()
+    cu = indices.new_tensor([0, 3, 8, -99])
+    spec = indices.new_tensor([[0, 1, 2], [4, -1, 5], [-99, -99, -99]])
+    prev = indices.new_tensor([1, 2, -99])
+    accepted = indices.new_tensor([0, 3, -99])
+    active_rows, active_seqs = indices.new_tensor([8]), indices.new_tensor([2])
+    options = {
+        "verify": dict(spec_state_indices=spec, prev_accepted_idx=prev),
+        "prefix": dict(seq_accepted_lens=accepted),
+        "probe": dict(commit=False),
+    }[mode]
+
+    def launch():
+        ticket = prepare_tmix_wkv7_recurrent_metadata(
+            cu, indices, state_pool_size=8, token_capacity=10, sequence_capacity=3,
+            max_seqlen_capacity=5, num_active_tokens=active_rows, num_active_sequences=active_seqs,
+        )
+        output = infer_cmix_rosa_forward_varlen(
+            ids, state=state, cu_seqlens=cu, state_indices=indices, validated_metadata=ticket, **options,
+        )
+        if mode == "probe":
+            state.advance_slots_(indices, accepted, num_active_sequences=active_seqs)
+        other.copy_slots_(state, indices, indices, validated_metadata=ticket)
+        return output, ticket
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        launch()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        output, ticket = launch()
+
+    if mode != "probe":
+        state.tokens.copy_(initial_tokens)
+        state.lengths.copy_(initial_lengths)
+        other.reset_slots_(history_slots)
+        if mode == "verify":
+            spec[0, 2].fill_(0)  # Duplicate a destination within the first row.
+        else:
+            accepted[0].fill_(4)  # The first row has three tokens.
+        graph.replay()
+        assert ticket._status().tolist() == [1, 0, 0]
+        assert (output == -1).all()
+        assert torch.equal(state.tokens, initial_tokens)
+        assert torch.equal(state.lengths, initial_lengths)
+        assert (other.lengths == 0).all()
+        spec[0, 2].fill_(2)
+
+    for count, selectors, keep in ((2, (1, 2), (0, 3)), (1, (2, -99), (3, -99)),
+                                    (2, (0, 0), (1, 5)), (0, (-99, -99), (-99, -99))):
+        state.tokens.copy_(initial_tokens)
+        state.lengths.copy_(initial_lengths)
+        other.reset_slots_(history_slots)
+        prev[:2].copy_(indices.new_tensor(selectors))
+        accepted[:2].copy_(indices.new_tensor(keep))
+        active_seqs.fill_(count)
+        active_rows.fill_((0, 3, 8)[count])
+        graph.replay()
+
+        assert ticket._status().tolist() == [0, (0, 3, 8)[count], count]
+        want = [-1] * ids.numel()
+        stored = [*histories, [], []]
+        for row in range(count):
+            candidates = ([0, 1, 2], [4, -1, 5])[row]
+            source = candidates[selectors[row] if mode == "verify" else 0]
+            base = histories[source]
+            length = keep[row] if mode == "prefix" else len(new[row])
+            start = (0, 3)[row]
+            want[start:start + length] = _rosa_suffix_automaton(base + new[row][:length])[len(base):]
+            if mode == "verify" and row == 0:
+                for step, dst in enumerate(candidates):
+                    stored[dst] = base + new[row][:step + 1]
+            else:
+                stored[candidates[0]] = base + new[row][:len(new[row]) if mode == "verify" else keep[row]]
+        assert output.tolist() == want
+        assert state.lengths.tolist() == list(map(len, stored))
+        for slot, seq in enumerate(stored):
+            assert state.tokens[slot, :len(seq)].tolist() == seq
+        for slot in (0, 4)[:count]:
+            assert other.tokens[slot, :len(stored[slot])].tolist() == stored[slot]
+            assert other.lengths[slot] == len(stored[slot])
+        if mode == "probe":
+            for row, slot in enumerate((0, 4)[:count]):
+                history = histories[slot]
+                assert state.tokens[slot, len(history):len(history) + len(new[row])].tolist() == new[row]
+
+
+@pytest.mark.cuda_graph
+def test_cmix_rosa_static_metadata_is_capture_safe():
+    from flashrwkv2 import infer_cmix_rosa_forward_varlen, prepare_cmix_rosa_state, pretrain_cmix_rosa_forward
+
+    ids = torch.tensor([2, 3, 2, 3, 2], device="cuda", dtype=torch.int32)
+    cu, slot = ids.new_tensor([0, ids.numel()]), ids.new_zeros(1)
+    state, replica = (prepare_cmix_rosa_state(1, ids.numel()) for _ in range(2))
+    advance = ids.new_tensor([ids.numel()])
+
+    def launch():
+        state.reset_slots_(slot)
+        result = infer_cmix_rosa_forward_varlen(ids, state=state, cu_seqlens=cu, state_indices=slot, commit=False)
+        state.advance_slots_(slot, advance)
+        replica.copy_slots_(state, slot, slot)
+        return result, pretrain_cmix_rosa_forward(ids[None, :])
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        launch()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        inference, training = launch()
+
+    for sequence in ((2, 3, 2, 3, 2), (1, 1, 2, 1, 1)):
+        ids.copy_(ids.new_tensor(sequence))
+        graph.replay()
+        expected = ids.new_tensor(_rosa_suffix_automaton(sequence), dtype=torch.int64)
+        assert torch.equal(inference, expected)
+        assert torch.equal(training[0], expected)
+        assert torch.equal(replica.tokens[0], ids)
+        assert replica.lengths.tolist() == [ids.numel()]
+
+
+@pytest.mark.parametrize("prepare_plan", [False, True])
+@pytest.mark.parametrize("mode", ["verify", "prefix"])
+def test_shared_ticket_resolves_speculation_once(monkeypatch, prepare_plan, mode):
+    from flashrwkv2 import (
+        infer_cmix_postnorm_tokenshift_forward_varlen,
+        infer_cmix_rosa_forward_varlen,
+        infer_tmix_postnorm_tokenshift_forward_varlen,
+        infer_tmix_wkv7_recurrent_fp32io16_forward_varlen,
+        prepare_cmix_rosa_state,
+        prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor,
+    )
+    from flashrwkv2._internal import state as state_ops
+
+    launches = []
+    resolve = state_ops._resolve_speculative_plan
+
+    def track(*config):
+        launch = resolve(*config)
+
+        def call(*args):
+            launches.append(config)
+            return launch(*args)
+
+        return call
+
+    monkeypatch.setattr(state_ops, "_resolve_speculative_plan", track)
+    torch.manual_seed(732)
+    cu = torch.tensor([0, 2], device="cuda", dtype=torch.int32)
+    slots = cu.new_zeros(1)
+    previous = slots.new_tensor([1])
+    accepted = slots.new_tensor([1])
+    kwargs = (
+        dict(spec_state_indices=slots.new_tensor([[0, 1]]), prev_accepted_idx=previous)
+        if mode == "verify" else dict(seq_accepted_lens=accepted)
+    )
+    ticket = prepare_tmix_wkv7_recurrent_metadata(
+        cu, slots, total_tokens=2, state_pool_size=2, **(kwargs if prepare_plan else {}),
+    )
+    common = dict(cu_seqlens=cu, state_indices=slots, validated_metadata=ticket, **({} if prepare_plan else kwargs))
+    x, res = (_bf16((2, 64), 0.05) for _ in range(2))
+    weight, bias, mix = (_bf16((64,), 0.05) for _ in range(3))
+    tmix_pool, cmix_pool = (_bf16((2, 64), 0.05) for _ in range(2))
+    recurrent = prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor(
+        torch.zeros((2, 1, 64, 64), dtype=torch.float32, device="cuda"),
+    )
+    router = _bf16((4, 64), 0.05)
+    rosa = prepare_cmix_rosa_state(2, 8)
+
+    def shift():
+        return infer_tmix_postnorm_tokenshift_forward_varlen(
+            x, res, weight, bias, *([mix] * 6), shift_state_pool=tmix_pool, **common,
+        )
+
+    shift()
+    plan = ticket._cache[2]
+    with TorchOperationRecorder() as recorder:
+        infer_tmix_wkv7_recurrent_fp32io16_forward_varlen(*([x[:, None]] * 6), state=recurrent, **common)
+        infer_cmix_postnorm_tokenshift_forward_varlen(
+            x, res, weight, bias, mix, router, 2, shift_state_pool=cmix_pool, **common,
+        )
+        infer_cmix_rosa_forward_varlen(cu.new_tensor([5, 5]), state=rosa, **common)
+
+    assert len(launches) == 1
+    assert ticket._cache[2] is plan
+    assert not {"aten::cat", "aten::sort", "aten::searchsorted"} & set(recorder.operations)
+    if mode == "verify":
+        assert plan.wkv_indices.tolist() == [[1, 2, 0, 1]]
+        assert rosa.lengths.tolist() == [1, 2]
+        previous.zero_()
+    else:
+        assert plan.wkv_indices.tolist() == [[0, 1, 0]]
+        assert rosa.lengths.tolist() == [1, 0]
+        accepted.fill_(2)
+
+    shift()
+    assert len(launches) == 2
+    assert ticket._cache[2] is not plan
+    assert ticket._cache[2].wkv_indices.tolist() == ([[0, 2, 0, 1]] if mode == "verify" else [[0, 2, 0]])
+
+
+def test_cmix_rosa_eager_validation_preserves_state_and_cuda_context():
+    from flashrwkv2 import infer_cmix_rosa_forward_varlen, prepare_cmix_rosa_state, pretrain_cmix_rosa_forward
+
+    ids = torch.tensor([2, 2], device="cuda", dtype=torch.int64)
+    cu = torch.tensor([0, 2], device="cuda", dtype=torch.int32)
+    slot, bad_slot = cu.new_zeros(1), cu.new_tensor([2])
+    state, replica = (prepare_cmix_rosa_state(1, 2) for _ in range(2))
+    state.tokens.zero_()
+    args = dict(state=state, cu_seqlens=cu, state_indices=slot)
+    for mode in (
+        dict(spec_state_indices=slot[:, None], prev_accepted_idx=slot),
+        dict(prev_accepted_idx=slot),
+        dict(seq_accepted_lens=slot),
+    ):
+        with pytest.raises(ValueError, match="commit=False cannot be combined"):
+            infer_cmix_rosa_forward_varlen(ids, **args, commit=False, **mode)
+    ticket = prepare_tmix_wkv7_recurrent_metadata(
+        cu, slot, state_pool_size=1, total_tokens=2, seq_accepted_lens=slot,
+    )
+    with pytest.raises(ValueError, match="commit=False cannot be combined"):
+        infer_cmix_rosa_forward_varlen(ids, **args, validated_metadata=ticket, commit=False)
+    with pytest.raises(ValueError, match="packed ROSA"):
+        pretrain_cmix_rosa_forward(ids, cu_seqlens=cu.new_tensor([1, 2]))
+    with pytest.raises(ValueError, match="packed ROSA"):
+        infer_cmix_rosa_forward_varlen(ids, **{**args, "state_indices": bad_slot})
+    with pytest.raises(ValueError, match="state pool"):
+        state.reset_slots_(bad_slot)
+    with pytest.raises(ValueError, match="unique destinations"):
+        replica.copy_slots_(state, slot, bad_slot)
+    with pytest.raises(ValueError, match="updated lengths"):
+        state.advance_slots_(slot, cu.new_tensor([3]))
+    with pytest.raises(ValueError, match="active count"):
+        state.advance_slots_(slot, slot, num_active_sequences=bad_slot)
+    with pytest.raises(ValueError, match="int32"):
+        infer_cmix_rosa_forward_varlen(ids.new_tensor([2, 1 << 40]), **args)
+    assert (state.lengths == 0).all()
+    assert (state.tokens == 0).all()
+    assert infer_cmix_rosa_forward_varlen(ids, **args).tolist() == [-1, 2]
+
+
+@pytest.mark.cuda_graph
+def test_cmix_rosa_live_history_and_slot_validation_recovers():
+    from flashrwkv2 import infer_cmix_rosa_forward_varlen, prepare_cmix_rosa_state
+
+    ids = torch.tensor([2, 2], device="cuda", dtype=torch.int64)
+    cu = torch.tensor([0, 2], device="cuda", dtype=torch.int32)
+    slot = cu.new_zeros(1)
+    active_rows, active_seqs = cu.new_tensor([2]), cu.new_tensor([1])
+    destination = slot.clone()
+    delta = cu.new_tensor([1])
+    state, replica, advance = (prepare_cmix_rosa_state(1, 2) for _ in range(3))
+    state.tokens.zero_()
+    replica.tokens.zero_()
+
+    def launch():
+        ticket = prepare_tmix_wkv7_recurrent_metadata(
+            cu, slot, state_pool_size=1, token_capacity=2, sequence_capacity=1,
+            max_seqlen_capacity=2, num_active_tokens=active_rows, num_active_sequences=active_seqs,
+        )
+        replica.copy_slots_(state, slot, destination, validated_metadata=ticket)
+        advance.advance_slots_(slot, delta, num_active_sequences=active_seqs)
+        return infer_cmix_rosa_forward_varlen(
+            ids, state=state, cu_seqlens=cu, state_indices=slot, validated_metadata=ticket,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        launch()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        output = launch()
+
+    # First overflow the history, then pass an ID the int32 history cannot store.
+    for base, token in ((1, 2), (0, 1 << 40)):
+        state.lengths.fill_(base)
+        state.tokens.zero_()
+        advance.lengths.zero_()
+        ids[1].fill_(token)
+        destination.fill_(1)
+        delta.fill_(3)
+        graph.replay()
+        assert (output == -1).all()
+        assert state.lengths.tolist() == [base]
+        assert (state.tokens == 0).all()
+        assert (replica.lengths == 0).all()
+        assert (replica.tokens == 0).all()
+        assert (advance.lengths == 0).all()
+
+    active_seqs.fill_(3)
+    graph.replay()
+    assert (output == -1).all() and (advance.lengths == 0).all()
+
+    active_seqs.fill_(1)
+    ids[1].fill_(2)
+    destination.zero_()
+    delta.fill_(1)
+    graph.replay()
+    assert output.tolist() == [-1, 2]
+    assert state.lengths.tolist() == [2]
+    assert advance.lengths.tolist() == [1]
+    # The copy runs before inference and sees the preexisting committed state.
+    state.lengths.fill_(1)
+    graph.replay()
+    assert replica.lengths.tolist() == [1]
+    assert replica.tokens[0, 0] == 2

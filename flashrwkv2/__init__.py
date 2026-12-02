@@ -26,8 +26,11 @@ from .cmix import (
     infer_cmix_deepembed_rosa_forward_varlen,
     infer_cmix_forward_varlen,
     infer_cmix_postnorm_tokenshift_forward_varlen,
+    infer_cmix_rosa_forward_varlen,
+    prepare_cmix_rosa_state,
     pretrain_cmix_bf16,
     pretrain_cmix_deepembed_rosa_bf16,
+    pretrain_cmix_rosa_forward,
     pretrain_cmix_tokenshift_bf16,
 )
 from .embedding import infer_embedding_ln0_forward_varlen
@@ -74,6 +77,7 @@ __all__ = [
     "infer_cmix_deepembed_rosa_forward_varlen",
     "infer_cmix_forward_varlen",
     "infer_cmix_postnorm_tokenshift_forward_varlen",
+    "infer_cmix_rosa_forward_varlen",
     "infer_embedding_ln0_forward_varlen",
     "infer_head_linear_all_forward_varlen",
     "infer_post_norm_output_forward_varlen",
@@ -87,11 +91,13 @@ __all__ = [
     "infer_tmix_wkv_prepare_forward_varlen",
     "infer_tmix_wkv_prepare_wfp8e4m3_abf16_forward_varlen",
     "infer_tmix_wkv_prepare_wfp8e4m3_afp8e4m3_forward_varlen",
+    "prepare_cmix_rosa_state",
     "prepare_tmix_wkv7_recurrent_fp16_state_from_tensor",
     "prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor",
     "prepare_tmix_wkv7_recurrent_metadata",
     "pretrain_cmix_bf16",
     "pretrain_cmix_deepembed_rosa_bf16",
+    "pretrain_cmix_rosa_forward",
     "pretrain_cmix_tokenshift_bf16",
     "pretrain_head_ce_bf16",
     "pretrain_head_l2wrap_ce_bf16",
@@ -106,4 +112,4 @@ __all__ = [
     "setup_sampling_states",
 ]
 
-__version__ = "0.2.0a6"
+__version__ = "0.2.0a7"

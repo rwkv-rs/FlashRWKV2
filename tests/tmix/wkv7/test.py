@@ -838,3 +838,141 @@ def test_live_mixed_prefill_matches_token_decode_after_row_reordering(batch):
     state.materialize_slots_(slots)
     control.materialize_slots_(slots)
     assert torch.equal(raw.view(torch.int16), reference.view(torch.int16))
+
+
+@pytest.mark.cuda_graph
+@pytest.mark.parametrize("dtype,heads", [(torch.float32, 2), (torch.float16, 40), (torch.float16, 64)])
+@pytest.mark.parametrize("mode", ["verify", "prefix"])
+def test_speculative_recurrence_matches_serial_decode(dtype, heads, mode):
+    _require_cuda_extension()
+    torch.manual_seed(363)
+    infer, prepare = _wkv_ops(dtype)
+    initial = (torch.randn(20, heads, 64, 64, device="cuda") * 0.02).to(dtype)
+    pool = initial.clone()
+    state = prepare(pool)
+    slots = torch.arange(16, device="cuda", dtype=torch.int32)
+    history = tuple((torch.randn(16, heads, 64, device="cuda") * 0.1).bfloat16() for _ in range(6))
+    infer(*history, state=state, cu_seqlens=torch.arange(17, device="cuda", dtype=torch.int32), state_indices=slots)
+    physical = pool.clone()
+    phase = state._delta[1].clone() if state._delta is not None else None
+    snapshot = state.clone()._state_pool
+    if phase is not None:
+        assert (phase[:16] & 1).any()
+        pool.copy_(physical)
+        state._delta[1].copy_(phase)
+
+    inputs = tuple((torch.randn(12, heads, 64, device="cuda") * 0.1).bfloat16() for _ in range(6))
+    cu = slots.new_tensor([0, 5, 10, 11, -1])
+    indices = slots.new_tensor([0, 6, 8, -1])
+    spec = slots.new_tensor([[0, 1, 2, 3, 4], [6, -1, 7, -1, -1], [8, -1, -1, -1, -1], [-99] * 5])
+    previous = slots.new_tensor([2, 2, 0, -99])
+    accepted = slots.new_tensor([0, 3, 1, -99])
+    num_tokens, num_sequences = slots.new_tensor([11]), slots.new_tensor([3])
+    options = (dict(spec_state_indices=spec, prev_accepted_idx=previous) if mode == "verify"
+               else dict(seq_accepted_lens=accepted))
+    bias = (torch.randn(heads, 64, device="cuda") * 0.03).bfloat16()
+
+    def launch(values, offsets, indices, options, ticket=None):
+        return infer(
+            *values, state=state, cu_seqlens=offsets, state_indices=indices,
+            validated_metadata=ticket, decay_bias=bias, scale=0.81, **options,
+        )
+
+    def launch_graph():
+        ticket = prepare_tmix_wkv7_recurrent_metadata(
+            cu, indices, state_pool_size=20, token_capacity=12, sequence_capacity=4,
+            max_seqlen_capacity=5, num_active_tokens=num_tokens, num_active_sequences=num_sequences, **options,
+        )
+        return launch(inputs, cu, indices, {}, ticket), ticket
+
+    def check(output, active, previous_host, accepted_host):
+        expected_pool = physical.clone()
+        expected_phase = phase.clone() if phase is not None else None
+        for row, (start, length) in enumerate(((0, 5), (5, 5), (10, 1))[:active]):
+            candidates = ([0, 1, 2, 3, 4], [6, -1, 7], [8])[row]
+            if mode == "prefix":
+                assert (output[start + accepted_host[row]:start + length] == 0).all()
+                length = accepted_host[row]
+            source = candidates[previous_host[row] if mode == "verify" else 0]
+            control_pool = snapshot[source:source + 1].clone()
+            control = prepare(control_pool)
+            for t in range(length):
+                token = start + t
+                wanted = infer(
+                    *(x[token:token + 1] for x in inputs), state=control,
+                    cu_seqlens=slots.new_tensor([0, 1]), state_indices=slots[:1], decay_bias=bias, scale=0.81,
+                )
+                assert torch.equal(output[token:token + 1], wanted)
+                if (mode == "verify" and row == 0) or t + 1 == length:
+                    dst = candidates[t if mode == "verify" and row == 0 else 0]
+                    expected_pool[dst] = control_pool[0]
+                    if phase is not None:
+                        expected_phase[dst].zero_()
+        assert torch.equal(pool, expected_pool)
+        if phase is not None:
+            assert torch.equal(state._delta[1], expected_phase)
+
+    def restore():
+        pool.copy_(physical)
+        if phase is not None:
+            state._delta[1].copy_(phase)
+
+    static_options = {name: tensor[:3] for name, tensor in options.items()}
+    output = launch(tuple(x[:11] for x in inputs), cu[:4], indices[:3], static_options)
+    check(output, 3, (2, 2, 0), (0, 3, 1))
+    restore()
+    graph, (output, ticket) = _capture_graph(launch_graph)
+    restore()
+    if mode == "verify":
+        spec[0, 3].fill_(20)
+    else:
+        accepted[0].fill_(-1)
+    graph.replay()
+    assert ticket._status().tolist() == [1, 0, 0]
+    assert output.isnan().all()
+    assert torch.equal(pool, physical)
+    if phase is not None:
+        assert torch.equal(state._delta[1], phase)
+    spec[0, 3].fill_(3)
+    for active, prev, keep in ((3, (2, 2, 0), (0, 3, 1)), (2, (4, 0, -99), (5, 0, -99)),
+                               (3, (0, 2, 0), (1, 5, 0)), (0, (-99,) * 3, (-99,) * 3)):
+        restore()
+        previous[:3].copy_(slots.new_tensor(prev))
+        accepted[:3].copy_(slots.new_tensor(keep))
+        num_sequences.fill_(active)
+        num_tokens.fill_((0, 5, 10, 11)[active])
+        graph.replay()
+        assert ticket._status().tolist() == [0, (0, 5, 10, 11)[active], active]
+        check(output, active, prev, keep)
+
+
+def test_speculative_recurrence_single_slot_state_only_and_mode_errors():
+    inputs, initial, cu, slots = _case()
+    infer, prepare = _wkv_ops(initial.dtype)
+    pool = initial.clone()
+    state = prepare(pool)
+    # Verify into a different destination is tested by the wider mixed batch.
+    # Width one always commits the last token, even for a multi-token row.
+    spec = slots[:, None].contiguous()
+    prev = torch.zeros_like(slots)
+    args = dict(state=state, cu_seqlens=cu, state_indices=slots)
+    for bad in (
+        dict(spec_state_indices=spec),
+        dict(prev_accepted_idx=prev),
+        dict(spec_state_indices=spec, prev_accepted_idx=prev, seq_accepted_lens=prev),
+        dict(spec_state_indices=spec, prev_accepted_idx=prev, save=True),
+        dict(seq_accepted_lens=prev, save=True),
+        dict(spec_state_indices=spec.expand(-1, 9), prev_accepted_idx=prev),
+        dict(seq_accepted_lens=prev.long()),
+        dict(seq_accepted_lens=slots.new_tensor([3, 0])),
+        dict(spec_state_indices=slots.new_tensor([[3], [3]]), prev_accepted_idx=prev),
+        dict(spec_state_indices=slots.new_tensor([[4], [1]]), prev_accepted_idx=prev),
+    ):
+        with pytest.raises(ValueError):
+            infer(*inputs, **args, **bad)
+        assert torch.equal(pool, initial)
+
+    assert infer(None, *inputs[1:], **args, spec_state_indices=spec, prev_accepted_idx=prev) is None
+    expected = prepare(initial.clone())
+    infer(*inputs, **{**args, "state": expected})
+    assert torch.equal(pool, expected._state_pool)

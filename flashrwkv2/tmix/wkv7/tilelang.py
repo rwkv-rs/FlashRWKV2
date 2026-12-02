@@ -197,7 +197,7 @@ def _decode_traversal(heads, ordered, compact):
 def _fp16_serving_kernel(
     heads, scale, bias_dtype, has_bias, ordered, with_log, allow_append,
     alternate=False, bulk_threshold=0, fields=5, rows="all", checkpoint_interval=0,
-    write_output=True,
+    write_output=True, spec_width=0,
 ):
     """D64 recurrence: each warp sums fixed contiguous key groups for its value columns."""
     n, batch, slots = T.dynamic("n, batch, slots")
@@ -315,7 +315,7 @@ def _fp16_serving_kernel(
             Y[token, h, tid] = T.cast(sy[0] * scale, "bfloat16")
 
     @T.macro
-    def full_head(R, W, K, V, A, B, Bias, Pool, Log, Phase, Y, Boundaries, seq, start, end, slot, h, tid, single):
+    def full_head(R, W, K, V, A, B, Bias, Pool, Log, Phase, Y, Boundaries, Destinations, seq, start, end, slot, h, tid, single):
         vectors = T.alloc_shared((1 if single else 4, 6, 64), "float32")
         past = T.alloc_shared((5 if with_log else 0, 64), "float32")
         pending = T.alloc_shared((1 if with_log else 0,), "int32")
@@ -343,6 +343,7 @@ def _fp16_serving_kernel(
                                         T.fma(past[3, key], past[4, tid], past[0, key] * state[key]))
                         state[key] = T.cast(T.cast(updated, "float16"), "float32")
                     T.sync_threads()
+        per_token = Destinations[seq, 3] >= 0 if spec_width > 1 else False
         if single:
             column_step(state, vectors, Y, Boundaries, start, seq, start, h, 0, tid, sa)
         else:
@@ -352,63 +353,83 @@ def _fp16_serving_kernel(
                 T.sync_threads()
                 for t in T.unroll(4):
                     column_step(state, vectors, Y, Boundaries, start + chunk * 4 + t, seq, start, h, t, tid, sa)
+                    if spec_width > 1 and per_token:
+                        dst = Destinations[seq, 2 + chunk * 4 + t]
+                        for key in T.unroll(64):
+                            Pool[dst, h, key, tid] = T.cast(state[key], "float16")
+                        if with_log and tid == 0:
+                            Phase[dst, h] = 0
                 T.sync_threads()
             for tail in T.serial((end - start) % 4):
                 token = end - (end - start) % 4 + tail
                 load_token(R, W, K, V, A, B, Bias, vectors, token, h, 0, tid)
                 T.sync_threads()
                 column_step(state, vectors, Y, Boundaries, token, seq, start, h, 0, tid, sa)
+                if spec_width > 1 and per_token:
+                    dst = Destinations[seq, 2 + token - start]
+                    for key in T.unroll(64):
+                        Pool[dst, h, key, tid] = T.cast(state[key], "float16")
+                    if with_log and tid == 0:
+                        Phase[dst, h] = 0
                 T.sync_threads()
-        # Offset the three-step cycle by head so each call writes back part of the pool.
-        append = False
-        if with_log and allow_append and single:
-            if fields == 6:
-                tick = (pending[0] >> 17) + h * 3 // heads
-                append = (pending[0] & count_mask) < records and (rows != "decode" or tick % 3 != 2)
-            else:
-                append = (pending[0] & 1) == 0
-            if append:
+        if spec_width:
+            if not per_token:
+                dst = Destinations[seq, 2]
+                for key in T.unroll(64):
+                    Pool[dst, h, key, tid] = T.cast(state[key], "float16")
+                if with_log and tid == 0:
+                    Phase[dst, h] = 0
+        else:
+            # Offset the three-step cycle by head so each call writes back part of the pool.
+            append = False
+            if with_log and allow_append and single:
                 if fields == 6:
-                    # The four BF16 operands take two words. The state dot keeps all 32 bits.
-                    w = T.cast(W[start, h, tid], "float32")
-                    if has_bias:
-                        w = T.cast(T.cast(w + T.cast(Bias[h, tid], "float32"), "bfloat16"), "float32")
-                    wk = ((T.reinterpret(w, "uint32") & T.uint32(0xffff0000))
-                          | (T.reinterpret(vectors[0, 2, tid], "uint32") >> 16))
-                    vb = ((T.reinterpret(vectors[0, 3, tid], "uint32") & T.uint32(0xffff0000))
-                          | (T.reinterpret(vectors[0, 5, tid], "uint32") >> 16))
-                    log_offset = 3 * (pending[0] & count_mask)
-                    Log[slot, h, log_offset, tid] = T.reinterpret(wk, "float32")
-                    Log[slot, h, log_offset + 1, tid] = T.reinterpret(vb, "float32")
-                    Log[slot, h, log_offset + 2, tid] = sa[0]
+                    tick = (pending[0] >> 17) + h * 3 // heads
+                    append = (pending[0] & count_mask) < records and (rows != "decode" or tick % 3 != 2)
                 else:
-                    Log[slot, h, 0, tid] = vectors[0, 1, tid]
-                    Log[slot, h, 1, tid] = vectors[0, 2, tid]
-                    Log[slot, h, 2, tid] = vectors[0, 3, tid]
-                    Log[slot, h, 3, tid] = vectors[0, 5, tid]
-                    Log[slot, h, 4, tid] = sa[0]
+                    append = (pending[0] & 1) == 0
+                if append:
+                    if fields == 6:
+                        # The four BF16 operands take two words. The state dot keeps all 32 bits.
+                        w = T.cast(W[start, h, tid], "float32")
+                        if has_bias:
+                            w = T.cast(T.cast(w + T.cast(Bias[h, tid], "float32"), "bfloat16"), "float32")
+                        wk = ((T.reinterpret(w, "uint32") & T.uint32(0xffff0000))
+                              | (T.reinterpret(vectors[0, 2, tid], "uint32") >> 16))
+                        vb = ((T.reinterpret(vectors[0, 3, tid], "uint32") & T.uint32(0xffff0000))
+                              | (T.reinterpret(vectors[0, 5, tid], "uint32") >> 16))
+                        log_offset = 3 * (pending[0] & count_mask)
+                        Log[slot, h, log_offset, tid] = T.reinterpret(wk, "float32")
+                        Log[slot, h, log_offset + 1, tid] = T.reinterpret(vb, "float32")
+                        Log[slot, h, log_offset + 2, tid] = sa[0]
+                    else:
+                        Log[slot, h, 0, tid] = vectors[0, 1, tid]
+                        Log[slot, h, 1, tid] = vectors[0, 2, tid]
+                        Log[slot, h, 2, tid] = vectors[0, 3, tid]
+                        Log[slot, h, 3, tid] = vectors[0, 5, tid]
+                        Log[slot, h, 4, tid] = sa[0]
+                else:
+                    for key in T.unroll(64):
+                        if rows == "decode":
+                            T.call_extern("void", "rwkv_stream_store", Pool.access_ptr("w"), offset + key * 64, state[key])
+                        else:
+                            Pool[slot, h, key, tid] = T.cast(state[key], "float16")
             else:
                 for key in T.unroll(64):
-                    if rows == "decode":
-                        T.call_extern("void", "rwkv_stream_store", Pool.access_ptr("w"), offset + key * 64, state[key])
+                    Pool[slot, h, key, tid] = T.cast(state[key], "float16")
+            if with_log:
+                if tid == 0:
+                    if allow_append and single:
+                        if fields == 6:
+                            count = T.if_then_else(append, (pending[0] & count_mask) + 1, 0)
+                            epoch = ((pending[0] >> 17) + 1) % 3
+                            # Four independently claimable counts, the traversal bit, then the tick.
+                            direction = (pending[0] ^ 0x10000) & 0x10000
+                            Phase[slot, h] = (epoch << 17) | direction | count * 0x1111
+                        else:
+                            Phase[slot, h] = T.if_then_else(append, (1 << tiles) - 1, 0)
                     else:
-                        Pool[slot, h, key, tid] = T.cast(state[key], "float16")
-        else:
-            for key in T.unroll(64):
-                Pool[slot, h, key, tid] = T.cast(state[key], "float16")
-        if with_log:
-            if tid == 0:
-                if allow_append and single:
-                    if fields == 6:
-                        count = T.if_then_else(append, (pending[0] & count_mask) + 1, 0)
-                        epoch = ((pending[0] >> 17) + 1) % 3
-                        # Four independently claimable counts, the traversal bit, then the tick.
-                        direction = (pending[0] ^ 0x10000) & 0x10000
-                        Phase[slot, h] = (epoch << 17) | direction | count * 0x1111
-                    else:
-                        Phase[slot, h] = T.if_then_else(append, (1 << tiles) - 1, 0)
-                else:
-                    Phase[slot, h] = 0
+                        Phase[slot, h] = 0
 
     @T.prim_func
     def kernel(
@@ -417,7 +438,7 @@ def _fp16_serving_kernel(
         A: T.Tensor((n, heads, 64), "bfloat16"), B: T.Tensor((n, heads, 64), "bfloat16"),
         Pool: T.Tensor((slots, heads, 64, 64), "float16"), CU: T.Tensor((batch + 1,), "int32"),
         Bias: T.Tensor((heads if has_bias else 0, 64), bias_dtype),
-        Status: T.Tensor((3,), "int32"), Indices: T.Tensor((batch,), "int32"),
+        Status: T.Tensor((3,), "int32"), Indices: T.Tensor((batch, spec_width + 2) if spec_width else (batch,), "int32"),
         Y: T.Tensor((n if write_output else 0, heads, 64), "bfloat16"),
         Order: T.Tensor((batch + 1 if ordered else 0,), "int32"),
         Log: T.Tensor((slots if with_log else 0, heads, fields, 64), "float32"),
@@ -428,7 +449,9 @@ def _fp16_serving_kernel(
         # Full heads need one row per grid slot. A sparse prefill uses four value tiles.
         extra = T.min(batch, 4) * (tiles - 1) if ordered else T.if_then_else(batch == 1 and n > 1, tiles - 1, 0)
         width = batch if bulk_threshold else batch + extra
-        if rows == "prefill":
+        if spec_width:
+            width = batch
+        elif rows == "prefill":
             # Four value tiles per sparse prompt. Dense prompts stride the same grid.
             width = T.min(batch, 4) * tiles
         with T.Kernel(heads, width, threads=threads, prelude=reduction) as (h, priority):
@@ -446,69 +469,80 @@ def _fp16_serving_kernel(
                         row = Status[1] + i * batch + priority
                         if row < n:
                             Y[row, h, tid] = T.cast(float("nan"), "bfloat16")
-            num_prefills = Order[batch] if ordered else T.if_then_else(batch == 1 and Status[1] > 1, 1, 0)
-            tiled = T.if_then_else(num_prefills >= bulk_threshold, 0, num_prefills) if bulk_threshold else num_prefills
-            prefill_tasks = num_prefills + (tiles - 1) * tiled
-            if rows == "decode":
-                tasks = Status[2] - num_prefills
-            elif rows == "prefill":
-                tasks = prefill_tasks
+            if spec_width:
+                if Status[0] == 0 and priority < Status[2]:
+                    start = CU[priority]
+                    end = start + Indices[priority, 1]
+                    if write_output:
+                        for token in T.serial(end, CU[priority + 1]):
+                            Y[token, h, tid] = 0
+                    if end > start:
+                        full_head(R, W, K, V, A, B, Bias, Pool, Log, Phase, Y, Boundaries,
+                                  Indices, priority, start, end, Indices[priority, 0], h, tid, False)
             else:
-                tasks = Status[2] + (tiles - 1) * tiled
-            visits = T.cast(priority < tasks, "int32") if rows == "decode" else T.ceildiv(tasks - priority, width)
-            for offset in T.serial(visits):
-                rank = priority + offset * width
-                narrow = rank < tiles * tiled
-                is_prefill = True if rows == "prefill" else False if rows == "decode" else rank < prefill_tasks
-                direction = Reverse[0] if alternate else 0
+                num_prefills = Order[batch] if ordered else T.if_then_else(batch == 1 and Status[1] > 1, 1, 0)
+                tiled = T.if_then_else(num_prefills >= bulk_threshold, 0, num_prefills) if bulk_threshold else num_prefills
+                prefill_tasks = num_prefills + (tiles - 1) * tiled
                 if rows == "decode":
-                    index = T.if_then_else(direction != 0, Status[2] - 1 - priority, num_prefills + priority)
-                    seq = Order[index] if ordered else index
+                    tasks = Status[2] - num_prefills
+                elif rows == "prefill":
+                    tasks = prefill_tasks
                 else:
-                    seq = T.call_pure_extern("int32", "rwkv_row", Order.access_ptr("r"), rank, tiled,
-                                             num_prefills, Status[2], direction, int(ordered))
-                start, end = CU[seq], CU[seq + 1]
-                slot = Indices[seq]
-                if not is_prefill:
-                    full_head(R, W, K, V, A, B, Bias, Pool, Log, Phase, Y, Boundaries, seq, start, end, slot, h, tid, True)
-                elif bulk_threshold and not narrow:
-                    full_head(R, W, K, V, A, B, Bias, Pool, Log, Phase, Y, Boundaries, seq, start, end, slot, h, tid, False)
-                else:
-                    tile = rank % tiles
-                    col = tile * columns + local_col
-                    for j in T.unroll(keys):
-                        state[j] = T.cast(Pool[slot, h, group * keys + j, col], "float32")
-                    if with_log:
-                        if tid == 0:
-                            phase[0] = T.call_extern("int32", "rwkv_claim_prefill_tile", Phase.access_ptr("rw"), T.int64(slot) * heads + h, tile, 4 if fields == 6 else 1)
-                        T.sync_threads()
-                        for record in T.serial(records):
-                            if record < phase[0]:
-                                _load_deltalog(Log, slot, h, previous, fields, record)
-                                T.sync_threads()
-                                for j in T.unroll(keys):
-                                    k = group * keys + j
-                                    replay = T.fma(previous[1, k], previous[2, col],
-                                                   T.fma(previous[3, k], previous[4, col],
-                                                         previous[0, k] * state[j]))
-                                    state[j] = T.cast(T.cast(replay, "float16"), "float32")
-                                T.sync_threads()
-                    for chunk in T.serial((end - start) // 4):
-                        for t, k in T.Parallel(4, 64):
-                            load_token(R, W, K, V, A, B, Bias, vectors, start + chunk * 4 + t, h, t, k)
-                        T.sync_threads()
-                        for t in T.unroll(4):
-                            step(state, vectors, Y, Boundaries, start + chunk * 4 + t, seq, start, h, t, group, col, dot)
-                        T.sync_threads()
-                    for tail in T.serial((end - start) % 4):
-                        token = end - (end - start) % 4 + tail
-                        if tid < 64:
-                            load_token(R, W, K, V, A, B, Bias, vectors, token, h, 0, tid)
-                        T.sync_threads()
-                        step(state, vectors, Y, Boundaries, token, seq, start, h, 0, group, col, dot)
-                        T.sync_threads()
-                    for j in T.unroll(keys):
-                        Pool[slot, h, group * keys + j, col] = T.cast(state[j], "float16")
+                    tasks = Status[2] + (tiles - 1) * tiled
+                visits = T.cast(priority < tasks, "int32") if rows == "decode" else T.ceildiv(tasks - priority, width)
+                for offset in T.serial(visits):
+                    rank = priority + offset * width
+                    narrow = rank < tiles * tiled
+                    is_prefill = True if rows == "prefill" else False if rows == "decode" else rank < prefill_tasks
+                    direction = Reverse[0] if alternate else 0
+                    if rows == "decode":
+                        index = T.if_then_else(direction != 0, Status[2] - 1 - priority, num_prefills + priority)
+                        seq = Order[index] if ordered else index
+                    else:
+                        seq = T.call_pure_extern("int32", "rwkv_row", Order.access_ptr("r"), rank, tiled,
+                                                 num_prefills, Status[2], direction, int(ordered))
+                    start, end = CU[seq], CU[seq + 1]
+                    slot = Indices[seq]
+                    if not is_prefill:
+                        full_head(R, W, K, V, A, B, Bias, Pool, Log, Phase, Y, Boundaries, Indices, seq, start, end, slot, h, tid, True)
+                    elif bulk_threshold and not narrow:
+                        full_head(R, W, K, V, A, B, Bias, Pool, Log, Phase, Y, Boundaries, Indices, seq, start, end, slot, h, tid, False)
+                    else:
+                        tile = rank % tiles
+                        col = tile * columns + local_col
+                        for j in T.unroll(keys):
+                            state[j] = T.cast(Pool[slot, h, group * keys + j, col], "float32")
+                        if with_log:
+                            if tid == 0:
+                                phase[0] = T.call_extern("int32", "rwkv_claim_prefill_tile", Phase.access_ptr("rw"), T.int64(slot) * heads + h, tile, 4 if fields == 6 else 1)
+                            T.sync_threads()
+                            for record in T.serial(records):
+                                if record < phase[0]:
+                                    _load_deltalog(Log, slot, h, previous, fields, record)
+                                    T.sync_threads()
+                                    for j in T.unroll(keys):
+                                        k = group * keys + j
+                                        replay = T.fma(previous[1, k], previous[2, col],
+                                                       T.fma(previous[3, k], previous[4, col],
+                                                             previous[0, k] * state[j]))
+                                        state[j] = T.cast(T.cast(replay, "float16"), "float32")
+                                    T.sync_threads()
+                        for chunk in T.serial((end - start) // 4):
+                            for t, k in T.Parallel(4, 64):
+                                load_token(R, W, K, V, A, B, Bias, vectors, start + chunk * 4 + t, h, t, k)
+                            T.sync_threads()
+                            for t in T.unroll(4):
+                                step(state, vectors, Y, Boundaries, start + chunk * 4 + t, seq, start, h, t, group, col, dot)
+                            T.sync_threads()
+                        for tail in T.serial((end - start) % 4):
+                            token = end - (end - start) % 4 + tail
+                            if tid < 64:
+                                load_token(R, W, K, V, A, B, Bias, vectors, token, h, 0, tid)
+                            T.sync_threads()
+                            step(state, vectors, Y, Boundaries, token, seq, start, h, 0, group, col, dot)
+                            T.sync_threads()
+                        for j in T.unroll(keys):
+                            Pool[slot, h, group * keys + j, col] = T.cast(state[j], "float16")
     return kernel
 
 
@@ -527,6 +561,7 @@ def _forward_kernel(
     state_dtype: str = "float32",
     checkpoint_interval: int = _CHECKPOINT,
     write_output: bool = True,
+    spec_width: int = 0,
 ):
     n, batch = T.dynamic("n, batch")
     state_slots = T.dynamic("state_slots") if indexed else batch
@@ -548,7 +583,7 @@ def _forward_kernel(
         CU: T.Tensor((batch + 1,), "int32"),
         Bias: T.Tensor((heads if has_bias else 0, dim), bias_dtype),
         Status: T.Tensor((3 if has_status else 0,), "int32"),
-        Indices: T.Tensor((batch if indexed else 0,), "int32"),
+        Indices: T.Tensor((batch, spec_width + 2) if spec_width else (batch if indexed else 0,), "int32"),
         Y: T.Tensor((n if write_output else 0, heads, dim), "bfloat16"),
         SN: T.Tensor((0 if indexed else batch, heads, dim, dim), state_dtype),
         Boundaries: T.Tensor((checkpoints if save else 0, heads, dim, dim), state_dtype),
@@ -584,6 +619,13 @@ def _forward_kernel(
                 active = Status[0] == 0 and seq < Status[2]
                 start = T.if_then_else(active, CU[seq], 0)
                 end = T.if_then_else(active, CU[seq + 1], 0)
+                if spec_width:
+                    end = start + T.if_then_else(active, Indices[seq, 1], 0)
+                    if write_output and active:
+                        for token in T.serial(end, CU[seq + 1]):
+                            for value in T.Parallel(columns):
+                                Y[token, h, tile * columns + value] = 0
+                    active = active and end > start
                 if write_output:
                     for row in T.serial(T.ceildiv(n, batch)):
                         token = row * batch + seq
@@ -599,12 +641,13 @@ def _forward_kernel(
             if indexed:
                 T.clear(state)
                 if active:
-                    slot = Indices[seq]
+                    slot = Indices[seq, 0] if spec_width else Indices[seq]
                     for key, value in T.Parallel(dim, columns):
                         state[key, value] = S0[slot, h, key, tile * columns + value]
             else:
                 for key, value in T.Parallel(dim, columns):
                     state[key, value] = S0[seq, h, key, tile * columns + value]
+            per_token = active and Indices[seq, 3] >= 0 if spec_width > 1 else False
             for chunk in T.serial(T.ceildiv(end - start, prefetch_tokens)):
                 for prefetched, key in T.Parallel(prefetch_tokens, dim):
                     token = start + chunk * prefetch_tokens + prefetched
@@ -663,9 +706,13 @@ def _forward_kernel(
                                 Y[token, h, tile * columns + value] = T.cast(
                                     out[value] * scale, "bfloat16"
                                 )
+                        if spec_width > 1 and per_token:
+                            dst = Indices[seq, 2 + token - start]
+                            for key, value in T.Parallel(dim, columns):
+                                S0[dst, h, key, tile * columns + value] = state[key, value]
             if indexed:
-                if active:
-                    slot = Indices[seq]
+                if active and not per_token:
+                    slot = Indices[seq, 2] if spec_width else Indices[seq]
                     for key, value in T.Parallel(dim, columns):
                         S0[slot, h, key, tile * columns + value] = state[key, value]
             else:
@@ -1430,6 +1477,7 @@ def _infer_recurrent(
     save=False,
     boundaries=None,
     checkpoint_interval=_CHECKPOINT,
+    speculative=None,
 ):
     """Launch the common forward directly against an indexed inference pool."""
     write_output = r is not None
@@ -1491,8 +1539,12 @@ def _infer_recurrent(
     kernel_y = torch.empty_like(v) if write_output else kernel_r
     output = kernel_y if write_output else None
     bias = _bias_tensor(geometry, decay_bias)
+    spec_width = 0
+    if speculative is not None:
+        spec_width = speculative.destinations.shape[1]
+        state_indices, status = speculative.wkv_indices, speculative.status
     if state_pool.dtype == torch.float16 and dim == 64 and heads in (40, 64):
-        order = row_order
+        order = status[:0] if spec_width else row_order
         if order is None:
             lengths = torch.where(torch.arange(batch, device=device) < status[2],
                                   cu_seqlens[1:] - cu_seqlens[:-1], 0)
@@ -1529,6 +1581,7 @@ def _infer_recurrent(
         else:
             _fp16_serving_kernel(
                 *config, checkpoint_interval=checkpoint_interval if save else 0, write_output=write_output,
+                spec_width=spec_width,
             )(*tensors)
         return (output, boundaries) if save else output
 
@@ -1550,6 +1603,7 @@ def _infer_recurrent(
         str(state_pool.dtype).removeprefix("torch."),
         checkpoint_interval=checkpoint_interval,
         write_output=write_output,
+        spec_width=spec_width,
     )(
         kernel_r,
         decay_logits,

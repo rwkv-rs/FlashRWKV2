@@ -387,3 +387,100 @@ def test_shift_state_export_cuda_graph_writes_only_active_rows(length, capacity)
     for pool, saved in zip(pools, saves, strict=True):
         assert torch.equal(pool, initial)
         assert (saved == 123).all()
+
+
+@pytest.mark.cuda_graph
+@pytest.mark.parametrize("mode", ["verify", "prefix"])
+def test_speculative_tokenshift_matches_serial_decode(mode):
+    from flashrwkv2.cmix import infer_cmix_forward_varlen, infer_cmix_postnorm_tokenshift_forward_varlen
+
+    torch.manual_seed(740)
+    x, res = (_bf16((10, 128), 0.2) for _ in range(2))
+    weight, bias, *mixes = [_bf16((128,), 0.2) for _ in range(8)]
+    key, value, router = (_bf16((64, 128), 0.05) for _ in range(3))
+    initial = _bf16((10, 128))
+    pools = tuple(initial.clone() for _ in range(3))
+    cu = torch.tensor([0, 3, 8, 9, -1], device="cuda", dtype=torch.int32)
+    indices = cu.new_tensor([0, 4, 7, -99])
+    candidates = cu.new_tensor([[0, 1, 2], [4, -1, 5], [7, -1, -1], [-99, -99, -99]])
+    prev = cu.new_tensor([1, 2, 0, -99])
+    accepted = cu.new_tensor([0, 3, 1, -99])
+    active_rows, active_seqs = cu.new_tensor([9]), cu.new_tensor([3])
+    modes = (dict(spec_state_indices=candidates, prev_accepted_idx=prev) if mode == "verify"
+             else dict(seq_accepted_lens=accepted))
+
+    def launch(x, res, cu, indices, pools, ticket=None, **options):
+        common = dict(cu_seqlens=cu, state_indices=indices, validated_metadata=ticket, **options)
+        return (
+            infer_tmix_postnorm_tokenshift_forward_varlen(
+                x, res, weight, bias, *mixes, shift_state_pool=pools[0], **common,
+            ),
+            infer_cmix_forward_varlen(
+                x, res, weight, bias, mixes[0], key, value, shift_state_pool=pools[1], **common,
+            ),
+            infer_cmix_postnorm_tokenshift_forward_varlen(
+                x, res, weight, bias, mixes[0], router, 2, shift_state_pool=pools[2], **common,
+            )[:5],
+        )
+
+    def capture():
+        ticket = prepare_tmix_wkv7_recurrent_metadata(
+            cu, indices, state_pool_size=10, token_capacity=10, sequence_capacity=4,
+            max_seqlen_capacity=5, num_active_tokens=active_rows, num_active_sequences=active_seqs,
+        )
+        return launch(x, res, cu, indices, pools, ticket, **modes), ticket
+
+    def check(outputs, active, previous, keeps):
+        wanted = [initial.clone() for _ in pools]
+        for row, (start, length, slots) in enumerate(((0, 3, (0, 1, 2)), (3, 5, (4, -1, 5)), (8, 1, (7,)))[:active]):
+            length = length if mode == "verify" else keeps[row]
+            source = slots[previous[row] if mode == "verify" else 0]
+            control = tuple(initial[source:source + 1].clone() for _ in pools)
+            for step in range(length):
+                token = start + step
+                ref = launch(x[token:token + 1], res[token:token + 1], cu.new_tensor([0, 1]), cu.new_zeros(1), control)
+                for actual_op, expected_op in zip(outputs, ref, strict=True):
+                    for actual, expected in zip(actual_op, expected_op, strict=True):
+                        assert torch.equal(actual[token:token + 1], expected)
+                if (mode == "verify" and row == 0) or step + 1 == length:
+                    dst = slots[step if mode == "verify" and row == 0 else 0]
+                    for expected_pool, reference in zip(wanted, control, strict=True):
+                        expected_pool[dst] = reference[0]
+        for pool, expected_pool in zip(pools, wanted, strict=True):
+            assert torch.equal(pool, expected_pool)
+
+    static = launch(x[:9], res[:9], cu[:4], indices[:3], pools, **{k: v[:3] for k, v in modes.items()})
+    check(static, 3, (1, 2, 0), (0, 3, 1))
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        capture()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        outputs, ticket = capture()
+    for pool in pools:
+        pool.copy_(initial)
+    if mode == "verify":
+        candidates[0, 2].fill_(0)
+    else:
+        accepted[0].fill_(4)
+    graph.replay()
+    assert ticket._status().tolist() == [1, 0, 0]
+    for pool in pools:
+        assert torch.equal(pool, initial)
+    assert all(value.isnan().all() for value in (*outputs[0], outputs[1][0], *outputs[2][:3]))
+    assert (outputs[1][1] == 0).all()
+    assert all((value == 0).all() for value in outputs[2][3:])
+    candidates[0, 2].fill_(2)
+    for active, previous, keeps in ((3, (1, 2, 0), (0, 3, 1)), (2, (2, 0, -99), (3, 0, -99)),
+                                    (3, (0, 2, 0), (1, 5, 0)), (0, (-99,) * 3, (-99,) * 3)):
+        for pool in pools:
+            pool.copy_(initial)
+        prev[:3].copy_(cu.new_tensor(previous))
+        accepted[:3].copy_(cu.new_tensor(keeps))
+        active_seqs.fill_(active)
+        active_rows.fill_((0, 3, 8, 9)[active])
+        graph.replay()
+        check(outputs, active, previous, keeps)

@@ -466,7 +466,6 @@ def moe_epilogue(out, shared, deepembed, rosa, residual):
     )
 
 
-
 _PASSES = {
     "tl.disable_wgmma": True,
     "tl.disable_warp_specialized": True,
@@ -1083,3 +1082,247 @@ def deepembed_rosa(*inputs):
     if torch.compiler.is_compiling():
         return _compiled_epilogue(*inputs)[0]
     return _Epilogue.apply(*inputs)
+
+
+_ROSA_SCAN = r"""
+#include <stdint.h>
+template <typename Id>
+__device__ __forceinline__ int64_t rosa_token(
+    const Id* input, const int* history, int base, int position) {
+    return position < base ? history[position] : input[position - base];
+}
+
+template <typename Id>
+__device__ void rosa_short(
+    const Id* input, const int* history, int base, int p, int64_t* output) {
+    __shared__ int nearest;
+    __shared__ int first_mismatch;
+    const int lane = threadIdx.x;
+    const int64_t token = rosa_token(input, history, base, p);
+    if (lane == 0) nearest = -1;
+    __syncthreads();
+    int recent = -1;
+    for (int j = p - 1 - lane; j >= 0; j -= blockDim.x) {
+        if (rosa_token(input, history, base, j) == token) {
+            recent = j;
+            break;
+        }
+    }
+    for (int delta = 16; delta; delta /= 2)
+        recent = max(recent, __shfl_xor_sync(0xffffffff, recent, delta));
+    if ((lane & 31) == 0) atomicMax(&nearest, recent);
+    __syncthreads();
+    const int candidate = nearest;
+    if (candidate < 0) return;
+
+    // Establish a lower bound from the most recent occurrence. With repeated
+    // tokens the bound can eliminate every older candidate.
+    if (lane == 0) first_mismatch = candidate + 1;
+    __syncthreads();
+    int mismatch = candidate + 1;
+    for (int d = lane; d <= candidate; d += blockDim.x) {
+        if (rosa_token(input, history, base, candidate - d) !=
+            rosa_token(input, history, base, p - d)) {
+            mismatch = d;
+            break;
+        }
+    }
+    for (int delta = 16; delta; delta /= 2)
+        mismatch = min(mismatch, __shfl_xor_sync(0xffffffff, mismatch, delta));
+    if ((lane & 31) == 0) atomicMin(&first_mismatch, mismatch);
+    __syncthreads();
+    const int bound = first_mismatch;
+    const int64_t bound_token = rosa_token(input, history, base, p - bound);
+    unsigned long long best = lane == 0 ? (uint64_t(bound) << 32) | candidate : 0;
+    for (int j = candidate - 1 - lane; j >= bound; j -= blockDim.x) {
+        if (rosa_token(input, history, base, j) != token ||
+            rosa_token(input, history, base, j - bound) != bound_token) continue;
+        int length = 1;
+        while (length <= j && rosa_token(input, history, base, j - length) ==
+                              rosa_token(input, history, base, p - length)) ++length;
+        if (length > bound) best = max(best, (static_cast<unsigned long long>(length) << 32) | uint32_t(j));
+    }
+    for (int delta = 16; delta; delta /= 2)
+        best = max(best, __shfl_xor_sync(0xffffffff, best, delta));
+    if ((lane & 31) == 0 && best)
+        atomicMax(reinterpret_cast<unsigned long long*>(output), best);
+}
+
+template <typename Id>
+__device__ void rosa_diagonals(
+    const Id* input, const int* history, int base, int length, int tile, int64_t* output) {
+    const int distance = tile * blockDim.x + threadIdx.x + 1;
+    const int end = base + length;
+    // Along one diagonal, equality extends the previous common suffix by one.
+    // Seed at the boundary so chunked prefill also sees the committed history.
+    int run = 0;
+    for (int p = base - 1; p >= distance &&
+         rosa_token(input, history, base, p) == rosa_token(input, history, base, p - distance); --p)
+        ++run;
+    const int first = max(base, tile * int(blockDim.x) + 1);
+    for (int p = first; p < end; ++p) {
+        run = p >= distance && rosa_token(input, history, base, p) ==
+                               rosa_token(input, history, base, p - distance) ? run + 1 : 0;
+        unsigned long long rank = run ? (uint64_t(run) << 32) | uint32_t(p - distance) : 0;
+        for (int delta = 16; delta; delta /= 2)
+            rank = max(rank, __shfl_xor_sync(0xffffffff, rank, delta));
+        if ((threadIdx.x & 31) == 0 && rank)
+            atomicMax(reinterpret_cast<unsigned long long*>(output + p - base), rank);
+    }
+}
+"""
+
+
+@tilelang.jit(pass_configs={tilelang.PassConfigKey.TL_DISABLE_SAFE_MEMORY_ACCESS: True})
+def _rosa_match(id_dtype, has_history):
+    rows, batch, slots, capacity = T.dynamic("rows, batch, slots, capacity")
+
+    @T.prim_func
+    def kernel(
+        Ids: T.Tensor((rows,), id_dtype),
+        History: T.Tensor((slots, capacity), "int32"),
+        CU: T.Tensor((batch + 1,), "int32"),
+        Sources: T.Tensor((batch,), "int32"),
+        Bases: T.Tensor((batch,), "int32"),
+        Lengths: T.Tensor((batch,), "int32"),
+        Status: T.Tensor((3,), "int32"),
+        Matches: T.Tensor((rows,), "int64"),
+        scan_tiles: T.int32,
+    ):
+        with T.Kernel(scan_tiles, batch, threads=128, prelude=_ROSA_SCAN) as (tile, seq):
+            if Status[0] == 0 and seq < Status[2]:
+                start, length = CU[seq], Lengths[seq]
+                base = Bases[seq] if has_history else 0
+                history = T.int64(Sources[seq]) * capacity if has_history else 0
+                if length <= 8:
+                    if tile < length:
+                        T.evaluate(T.call_extern(
+                            "void", "rosa_short", Ids.access_ptr("r", offset=start),
+                            History.access_ptr("r", offset=history), base, base + tile,
+                            Matches.access_ptr("rw", offset=start + tile),
+                        ))
+                elif tile * 128 + 1 < base + length:
+                    T.evaluate(T.call_extern(
+                        "void", "rosa_diagonals", Ids.access_ptr("r", offset=start),
+                        History.access_ptr("r", offset=history), base, length, tile,
+                        Matches.access_ptr("rw", offset=start),
+                    ))
+
+    return kernel
+
+
+@tilelang.jit
+def _rosa_finish(id_dtype, has_history):
+    rows, batch, slots, capacity = T.dynamic("rows, batch, slots, capacity")
+
+    @T.prim_func
+    def kernel(
+        Ids: T.Tensor((rows,), id_dtype),
+        History: T.Tensor((slots, capacity), "int32"),
+        CU: T.Tensor((batch + 1,), "int32"),
+        Sources: T.Tensor((batch,), "int32"),
+        Bases: T.Tensor((batch,), "int32"),
+        Status: T.Tensor((3,), "int32"),
+        Matches: T.Tensor((rows,), "int64"),
+        Output: T.Tensor((rows,), "int64"),
+    ):
+        with T.Kernel(T.ceildiv(rows, 128), threads=128) as tile:
+            for t in T.Parallel(128):
+                row = tile * 128 + t
+                if row < rows:
+                    Output[row] = -1
+                    if Status[0] == 0 and Matches[row] != 0:
+                        lo = T.alloc_var("int32", init=0)
+                        hi = T.alloc_var("int32", init=Status[2])
+                        while lo < hi:
+                            mid = (lo + hi) // 2
+                            if CU[mid + 1] <= row:
+                                lo = mid + 1
+                            else:
+                                hi = mid
+                        successor = T.cast(Matches[row] & T.int64(0xffffffff), "int32") + 1
+                        base = Bases[lo] if has_history else 0
+                        if has_history and successor < base:
+                            Output[row] = History[Sources[lo], successor]
+                        else:
+                            Output[row] = Ids[CU[lo] + successor - base]
+
+    return kernel
+
+
+@tilelang.jit
+def _rosa_write(id_dtype, width, commit, copy_prefix):
+    rows, batch, slots, capacity = T.dynamic("rows, batch, slots, capacity")
+
+    @T.prim_func
+    def kernel(
+        Ids: T.Tensor((rows,), id_dtype),
+        History: T.Tensor((slots, capacity), "int32"),
+        PoolLengths: T.Tensor((slots,), "int32"),
+        CU: T.Tensor((batch + 1,), "int32"),
+        Sources: T.Tensor((batch,), "int32"),
+        Destinations: T.Tensor((batch, width), "int32"),
+        Bases: T.Tensor((batch,), "int32"),
+        Lengths: T.Tensor((batch,), "int32"),
+        Status: T.Tensor((3,), "int32"),
+        write_tiles: T.int32,
+    ):
+        with T.Kernel(write_tiles, batch, width, threads=128) as (tile, seq, step):
+            if Status[0] == 0 and seq < Status[2] and Lengths[seq] > 0:
+                dst = Destinations[seq, step]
+                if dst >= 0:
+                    src, base, start = Sources[seq], Bases[seq], CU[seq]
+                    per_token = T.if_then_else(width > 1, Destinations[seq, 1] >= 0, False)
+                    total = base + T.if_then_else(per_token, step + 1, Lengths[seq])
+                    for t in T.Parallel(256):
+                        position = tile * 256 + t + (0 if copy_prefix else base)
+                        if position < total:
+                            if position >= base:
+                                History[dst, position] = T.cast(Ids[start + position - base], "int32")
+                            elif src != dst:
+                                History[dst, position] = History[src, position]
+                    if commit and tile == 0 and T.get_thread_binding() == 0:
+                        PoolLengths[dst] = total
+
+    return kernel
+
+
+@tilelang.jit
+def _rosa_copy():
+    batch, source_slots, destination_slots, capacity = T.dynamic("batch, source_slots, destination_slots, capacity")
+
+    @T.prim_func
+    def kernel(
+        Source: T.Tensor((source_slots, capacity), "int32"),
+        Destination: T.Tensor((destination_slots, capacity), "int32"),
+        PoolLengths: T.Tensor((destination_slots,), "int32"),
+        Src: T.Tensor((batch,), "int32"),
+        Dst: T.Tensor((batch,), "int32"),
+        Lengths: T.Tensor((batch,), "int32"),
+        Status: T.Tensor((3,), "int32"),
+    ):
+        with T.Kernel(T.ceildiv(capacity, 256), batch, threads=128) as (tile, seq):
+            if Status[0] == 0 and seq < Status[2]:
+                length = Lengths[seq]
+                for t in T.Parallel(256):
+                    position = tile * 256 + t
+                    if position < length:
+                        Destination[Dst[seq], position] = Source[Src[seq], position]
+                if tile == 0 and T.get_thread_binding() == 0:
+                    PoolLengths[Dst[seq]] = length
+
+    return kernel
+
+
+def rosa_matches(ids, cu, status, lengths, max_positions, max_chunk, *, history=None, sources=None, bases=None):
+    has_history = history is not None
+    if not has_history:
+        history, sources, bases = cu[:0].view(0, 0), lengths, lengths
+    matches = torch.zeros_like(ids, dtype=torch.int64)
+    output = torch.empty_like(matches)
+    scan_tiles = max_chunk if max_chunk <= 8 else max(8, (max_positions + 127) // 128)
+    _rosa_match(_id_dtype(ids), has_history)(
+        ids, history, cu, sources, bases, lengths, status, matches, scan_tiles,
+    )
+    _rosa_finish(_id_dtype(ids), has_history)(ids, history, cu, sources, bases, status, matches, output)
+    return output

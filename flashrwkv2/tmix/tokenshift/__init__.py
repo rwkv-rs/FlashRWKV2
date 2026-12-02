@@ -27,6 +27,9 @@ def infer_tmix_postnorm_tokenshift_forward_varlen(
     eps: float = 1.0e-5,
     validated_metadata: object | None = None,
     save_normalized: torch.Tensor | None = None,
+    spec_state_indices: torch.Tensor | None = None,
+    prev_accepted_idx: torch.Tensor | None = None,
+    seq_accepted_lens: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Packed BF16 res/ln and 6-way TokenShift -> ``(res_out, r, w, k, v, a, g)``; updates ``shift_state_pool``."""
     if x.ndim != 2:
@@ -35,6 +38,7 @@ def infer_tmix_postnorm_tokenshift_forward_varlen(
         x, res, weight, bias, (x_r, x_w, x_k, x_v, x_a, x_g),
         shift_state_pool, cu_seqlens, state_indices, max_seqlen, eps, validated_metadata,
         save_normalized=save_normalized,
+        spec_state_indices=spec_state_indices, prev_accepted_idx=prev_accepted_idx, seq_accepted_lens=seq_accepted_lens,
     )
     return (total, *mixed)
 
@@ -42,6 +46,7 @@ def infer_tmix_postnorm_tokenshift_forward_varlen(
 def _postnorm_tokenshift_varlen(
     x, res, weight, bias, mixes, shift_state_pool, cu_seqlens, state_indices,
     max_seqlen, eps, validated_metadata, *, save_normalized=None, save_inputs=(),
+    spec_state_indices=None, prev_accepted_idx=None, seq_accepted_lens=None,
 ):
     from ..._internal.state import gather_state, scatter_state
     from ...post_norm.tilelang import norm
@@ -66,7 +71,17 @@ def _postnorm_tokenshift_varlen(
         )
     ticket._check_compatible(cu_seqlens, state_indices, x.shape[0], shift_state_pool.shape[0], launch_max)
     cu = ticket._query_start_loc_snapshot()
-    indices, status = ticket._state_indices_snapshot(), ticket._status()
+    indices, status = ticket._state_indices_snapshot(), ticket._base_status()
+    plan = ticket._speculative_plan(spec_state_indices, prev_accepted_idx, seq_accepted_lens)
+    if plan is not None:
+        from .tilelang import speculative_tokenshift
+
+        normalized, total = norm(x, weight, bias, eps, res, return_res=True)
+        mixed = speculative_tokenshift(
+            normalized, total, mixes, cu, shift_state_pool, plan, save_normalized=save_normalized,
+            fill_inactive=ticket._is_graph(),
+        )
+        return total, mixed
     if ticket._max_seqlen() == 1 and x.shape[0] == indices.numel():
         return fused_post_norm_tokenshift(
             x, res, weight, bias, mixes, shift_state_pool, indices, status, eps, save_normalized=save_normalized,
