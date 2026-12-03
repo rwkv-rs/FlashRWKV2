@@ -100,7 +100,7 @@ class _TmixWkv7RecurrentState:
             from .tilelang import _materialize_deltalog
 
             _materialize_deltalog(self._state_pool.shape[1], self._delta[0].shape[2], status is not None)(
-                self._state_pool, *self._delta, indices, status if status is not None else indices[:0],
+                self._state_pool, *self._delta, indices, status if status is not None else indices.new_empty(0),
             )
 
     def _drain_all(self) -> None:
