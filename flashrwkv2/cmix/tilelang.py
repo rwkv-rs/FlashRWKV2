@@ -94,12 +94,12 @@ def _prep_rows(channels: int, eps: float, save: bool, fp8: bool, decode: bool):
 def moe_prep_rows(x, res, weight, bias, mix, pool, indices, status, eps, saved, quantize_fp8, *, decode):
     rows, channels = x.shape
     res_out, normed = torch.empty_like(x), torch.empty_like(x)
-    flat = torch.empty_like(x) if decode else x[:0]
+    flat = torch.empty_like(x) if decode else x.new_empty((0, channels))
     fp8_rows = rows if quantize_fp8 else 0
     fp8 = x.new_empty((fp8_rows, channels), dtype=torch.float8_e4m3fn)
     scale = x.new_empty((fp8_rows, 1), dtype=torch.float32)
     _prep_rows(channels, eps, saved is not None, quantize_fp8, decode)(
-        x, res, weight, bias, mix, pool, indices, status, x[:0] if saved is None else saved,
+        x, res, weight, bias, mix, pool, indices, status, x.new_empty((0, channels)) if saved is None else saved,
         res_out, normed, flat, fp8, scale,
     )
     return res_out, normed, flat, fp8 if quantize_fp8 else None, scale if quantize_fp8 else None
@@ -453,15 +453,14 @@ def moe_epilogue(out, shared, deepembed, rosa, residual):
             if rosa_dim:
                 rosa_emb = F.linear(_rosa_gather(rosa_dim, rosa_id_dtype)(rosa_tokens, rosa_emb), rosa_proj)
     else:
-        ss = out[:, :0]
-        if rank:
-            ss = _deepembed_decode(channels, rank, str(ids.dtype).removeprefix("torch."))(normed, ids, emb, s1)
+        ss = (_deepembed_decode(channels, rank, str(ids.dtype).removeprefix("torch."))(normed, ids, emb, s1)
+              if rank else out.new_empty((rows, 0)))
     if not rosa_dim:
         rosa_tokens = out.new_empty(0, dtype=torch.int32)
     return _infer_epilogue(channels, shared is not None, residual is not None, rank, rosa_dim, rosa_id_dtype, preprojected)(
         out, out if shared is None else shared, out if residual is None else residual, ss,
-        out[:0] if s2 is None else s2, out[0] if s0 is None else s0, rosa_tokens,
-        (out if preprojected else out[:, :0]) if rosa_emb is None else rosa_emb,
+        out.new_empty((0, channels)) if s2 is None else s2, out[0] if s0 is None else s0, rosa_tokens,
+        (out if preprojected else out.new_empty((rows, 0))) if rosa_emb is None else rosa_emb,
         out.new_empty((channels, 0)) if rosa_proj is None else rosa_proj,
     )
 

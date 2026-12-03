@@ -159,7 +159,7 @@ def fused_post_norm_tokenshift(
     options = (x.shape[1], len(mixes), float(eps), group, save)
     total, output = _fused_forward(*options)(
         x, res, weight, bias, *mix_args, pool, indices, status,
-        save_normalized if save else x[:0],
+        save_normalized if save else x.new_empty((0, x.shape[1])),
     )
     return total, tuple(output.unbind(0))
 
@@ -321,7 +321,7 @@ def speculative_tokenshift(x, res, mixes, cu, pool, plan, *, save_normalized=Non
     _speculative_forward(
         x.shape[1], mixes.shape[0], plan.destinations.shape[1], save_normalized is not None, fill_inactive,
     )(x, res, mixes, cu, pool, plan.sources, plan.destinations, plan.lengths, plan.status,
-      x[:0] if save_normalized is None else save_normalized, output)
+      x.new_empty((0, x.shape[1])) if save_normalized is None else save_normalized, output)
     return tuple(output.unbind(0))
 
 
@@ -437,7 +437,7 @@ class _TokenShift(torch.autograd.Function):
             raise ValueError("tokenshift inputs must be 4-byte aligned")
         block = _tokenshift_block(x, mixes, cu_seqlens, initial)
         options = (x.shape[-1], mixes.shape[0], str(cu_seqlens.dtype).split(".")[-1], block)
-        y, final = _forward(*options)(x, mixes, cu_seqlens, initial, cu_seqlens[:0], x[:0])
+        y, final = _forward(*options)(x, mixes, cu_seqlens, initial, cu_seqlens[:0], x.new_empty((0, x.shape[1])))
         ctx.save_for_backward(x, mixes, cu_seqlens, initial)
         ctx.options = options
         return y, final
@@ -548,6 +548,6 @@ def tokenshift(
         options = (channels, mixes.shape[0], str(cu_seqlens.dtype).split('.')[-1], block, True, save, _fill_inactive)
         y, final = _forward(*options)(
             x, mixes, cu_seqlens, initial_shift, _status,
-            _save_normalized if save else x[:0],
+            _save_normalized if save else x.new_empty((0, channels)),
         )
     return tuple(y.unbind(0)), final

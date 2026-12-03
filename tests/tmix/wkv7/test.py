@@ -946,6 +946,29 @@ def test_speculative_recurrence_matches_serial_decode(dtype, heads, mode):
         check(output, active, prev, keep)
 
 
+@pytest.mark.parametrize("width", [2, 4])
+@pytest.mark.parametrize("mode", ["verify", "rollback"])
+def test_speculative_metadata_with_strided_single_state_index(width, mode):
+    _require_cuda_extension()
+    table = torch.arange(width, device="cuda", dtype=torch.int32).view(1, width)
+    indices = table[:, 0]
+    assert indices.is_contiguous() and indices.stride() == (width,)
+    cu = indices.new_tensor([0, width])
+
+    if mode == "verify":
+        options = dict(spec_state_indices=table, prev_accepted_idx=indices.new_tensor([1]))
+        expected = [1, width, *range(width)]
+    else:
+        options = dict(seq_accepted_lens=indices.new_tensor([width - 1]))
+        expected = [0, width - 1, 0]
+
+    ticket = prepare_tmix_wkv7_recurrent_metadata(
+        cu, indices, state_pool_size=64, total_tokens=width, max_seqlen=width, **options,
+    )
+    assert ticket._status().tolist() == [0, width, 1]
+    assert ticket._speculative_plan().wkv_indices.tolist() == [expected]
+
+
 def test_speculative_recurrence_single_slot_state_only_and_mode_errors():
     inputs, initial, cu, slots = _case()
     infer, prepare = _wkv_ops(initial.dtype)

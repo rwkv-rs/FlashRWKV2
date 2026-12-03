@@ -1535,7 +1535,7 @@ def _infer_recurrent(
                     raise ValueError("boundaries must not overlap inputs or state_pool")
     else:
         checkpoint_interval = _CHECKPOINT
-    kernel_r = r if write_output else geometry[:0]
+    kernel_r = r if write_output else geometry.new_empty((0, heads, dim))
     kernel_y = torch.empty_like(v) if write_output else kernel_r
     output = kernel_y if write_output else None
     bias = _bias_tensor(geometry, decay_bias)
@@ -1566,7 +1566,7 @@ def _infer_recurrent(
         )
         tensors = (kernel_r, decay_logits, k, v, a, b, state_pool, cu_seqlens, bias, status, state_indices,
                    kernel_y, order, log, phase, reverse,
-                   boundaries if save else state_pool[:0])
+                   boundaries if save else state_pool.new_empty((0, heads, dim, dim)))
         if alternate and log.shape[2] == 6:
             if order.numel():
                 caller = torch.cuda.current_stream(device)

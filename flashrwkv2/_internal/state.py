@@ -205,12 +205,12 @@ def speculative_state_plan(cu, indices, status, pool_size, spec, previous, accep
         width = spec.shape[1]
         check_state_index_tensor("spec_state_indices", spec, (batch, width), device)
         check_state_index_tensor("prev_accepted_idx", previous, (batch,), device)
-        accepted = indices[:0]
+        accepted = indices.new_empty(0)
         message = "invalid speculative source, length, or destination slot ownership"
     else:
         width = 1
         check_state_index_tensor("seq_accepted_lens", accepted, (batch,), device)
-        spec, previous = indices[:0].view(0, 1), indices[:0]
+        spec, previous = indices.new_empty((0, 1)), indices.new_empty(0)
         message = "active seq_accepted_lens must lie within the packed sequence lengths"
 
     plan = _SpeculativeStatePlan(
