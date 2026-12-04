@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import torch
 
+from . import _DEFAULT_DECAY_SCALE
+
 _SUPPORTED_HEAD_DIMS = (64, 128, 256)
 
 
@@ -51,8 +53,12 @@ def pretrain_tmix_wkv7_recurrent_bf16(
     return_final_state: bool = False,
     scale: float = 1.0,
     decay_bias: torch.Tensor | None = None,
+    decay_scale: float = _DEFAULT_DECAY_SCALE,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Differentiable WKV7 recurrence on dense ``[B,T,C]`` or packed ``[N,H,D]`` with FP32 state."""
+    """Differentiate WKV7 with FP32 state and ``exp(-decay_scale * sigmoid(w))`` retention.
+
+    Token inputs may be dense ``[B,T,C]`` or packed ``[N,H,D]``.
+    """
     from .tilelang import tmix_wkv7_recurrent
 
     values = (r, w, k, v, a, b)
@@ -71,7 +77,9 @@ def pretrain_tmix_wkv7_recurrent_bf16(
         check_cu_seqlens(cu_seqlens, r.shape[0])
     if initial_state is None:
         initial_state = r.new_zeros((batch, heads, head_size, head_size), dtype=torch.float32)
-    output, final = tmix_wkv7_recurrent(*values, initial_state, cu_seqlens, scale=scale, decay_bias=decay_bias)
+    output, final = tmix_wkv7_recurrent(
+        *values, initial_state, cu_seqlens, scale=scale, decay_bias=decay_bias, decay_scale=decay_scale,
+    )
     output = output.view_as(r)
     return (output, final) if return_final_state else output
 
