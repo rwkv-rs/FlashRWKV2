@@ -27,12 +27,11 @@ from ..._internal.execution import (
     _fixed_strategy_device,
     device_class,
 )
+from . import _DEFAULT_DECAY_SCALE
 
 _CHECKPOINT = 16
 _BACKWARD_SEGMENT = 4096
 _LOG2E = 1.4426950408889634
-_EXP_NEG_HALF = 0.6065306597126334
-_DECAY_EXP2 = -0.8750387749145276
 _PASSES = {tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False}
 _COMPILE_FLAGS = ["--fmad=false"]
 
@@ -40,6 +39,21 @@ _COMPILE_FLAGS = ["--fmad=false"]
 _TOK_R, _TOK_DECAY, _TOK_K, _TOK_V, _TOK_A, _TOK_B = 0, 1, 2, 3, 4, 5
 _LOG_DECAY, _LOG_K, _LOG_V, _LOG_B, _LOG_SA = 0, 1, 2, 3, 4
 _DELTALOG_STANDARD_FIELDS, _DELTALOG_COMPACT_FIELDS = 5, 6
+
+
+def _decay_exponent(logits, decay_scale):
+    if decay_scale <= 2**24:
+        return (-decay_scale * _LOG2E) / (1.0 + T.exp2(-_LOG2E * logits))
+    # Combine a large scale with the sigmoid numerator before exponentiation.
+    # Capping that product at 256 still rounds both retention and its slope to zero.
+    log2_numerator = math.log2(decay_scale) + _LOG2E * T.cast(T.min(logits, 0.0), "float64")
+    numerator = T.exp2(T.cast(T.min(log2_numerator, 8.0), "float32"))
+    return -_LOG2E * numerator / (1.0 + T.exp2(-_LOG2E * T.abs(logits)))
+
+
+def _custom_decay_slope(logits, exponent, decay):
+    # d exp(-s * sigmoid(w)) / dw = (-s * sigmoid(w)) * decay * sigmoid(-w).
+    return (exponent * (1.0 / _LOG2E)) * decay / (1.0 + T.exp2(_LOG2E * logits))
 
 
 @T.macro
@@ -79,7 +93,7 @@ def _load_deltalog(log, slot, head, previous, fields, record):
             wk = T.reinterpret(log[slot, head, 3 * record, key], "uint32")
             vb = T.reinterpret(log[slot, head, 3 * record + 1, key], "uint32")
             w = T.reinterpret(wk & T.uint32(0xffff0000), "float32")
-            previous[_LOG_DECAY, key] = T.exp2(_DECAY_EXP2 / (1.0 + T.exp2(-_LOG2E * w)))
+            previous[_LOG_DECAY, key] = T.exp2(_decay_exponent(w, _DEFAULT_DECAY_SCALE))
             previous[_LOG_K, key] = T.reinterpret(wk << 16, "float32")
             previous[_LOG_V, key] = T.reinterpret(vb & T.uint32(0xffff0000), "float32")
             previous[_LOG_B, key] = T.reinterpret(vb << 16, "float32")
@@ -196,8 +210,8 @@ def _decode_traversal(heads, ordered, compact):
               compile_flags=_COMPILE_FLAGS)
 def _fp16_serving_kernel(
     heads, scale, bias_dtype, has_bias, ordered, with_log, allow_append,
-    alternate=False, bulk_threshold=0, fields=5, rows="all", checkpoint_interval=0,
-    write_output=True, spec_width=0,
+    alternate=False, bulk_threshold=0, fields=5, decay_scale=_DEFAULT_DECAY_SCALE,
+    rows="all", checkpoint_interval=0, write_output=True, spec_width=0,
 ):
     """D64 recurrence: each warp sums fixed contiguous key groups for its value columns."""
     n, batch, slots = T.dynamic("n, batch, slots")
@@ -259,7 +273,7 @@ def _fp16_serving_kernel(
         logits = T.cast(W[token, h, key], "float32")
         if has_bias:
             logits = T.cast(T.cast(logits + T.cast(Bias[h, key], "float32"), "bfloat16"), "float32")
-        vectors[t, _TOK_DECAY, key] = T.exp2(_DECAY_EXP2 / (1.0 + T.exp2(-_LOG2E * logits)))
+        vectors[t, _TOK_DECAY, key] = T.exp2(_decay_exponent(logits, decay_scale))
         vectors[t, _TOK_K, key] = T.cast(K[token, h, key], "float32")
         vectors[t, _TOK_V, key] = T.cast(V[token, h, key], "float32")
         vectors[t, _TOK_A, key] = T.cast(A[token, h, key], "float32")
@@ -562,6 +576,7 @@ def _forward_kernel(
     checkpoint_interval: int = _CHECKPOINT,
     write_output: bool = True,
     spec_width: int = 0,
+    decay_scale: float = _DEFAULT_DECAY_SCALE,
 ):
     n, batch = T.dynamic("n, batch")
     state_slots = T.dynamic("state_slots") if indexed else batch
@@ -664,9 +679,7 @@ def _forward_kernel(
                                 ),
                                 "float32",
                             )
-                        wv[offset] = T.exp2(
-                            _DECAY_EXP2 / (1.0 + T.exp2(-_LOG2E * logits))
-                        )
+                        wv[offset] = T.exp2(_decay_exponent(logits, decay_scale))
                         kv[offset] = T.cast(K[token, h, key], "float32")
                         av[offset] = T.cast(A[token, h, key], "float32")
                         bv[offset] = T.cast(B[token, h, key], "float32")
@@ -744,7 +757,7 @@ def _backward_logit(w, bias, token, head, lane, has_bias, logit):
 
 
 @tilelang.jit(pass_configs=_PASSES, compile_flags=_COMPILE_FLAGS)
-def _prepare_sa_kernel(heads, has_bias, bias_dtype):
+def _prepare_sa_kernel(heads, has_bias, bias_dtype, decay_scale):
     n, batch = T.dynamic("n, batch")
     slots = n // _CHECKPOINT + batch
 
@@ -777,7 +790,7 @@ def _prepare_sa_kernel(heads, has_bias, bias_dtype):
                 chunk_end = T.min(end, chunk_start + _CHECKPOINT)
                 for t in T.serial(chunk_start, chunk_end):
                     _backward_logit(W, Bias, t, h, lane, has_bias, logit)
-                    staged[0, lane] = T.exp2(_DECAY_EXP2 / (1.0 + T.exp2(-_LOG2E * logit[0])))
+                    staged[0, lane] = T.exp2(_decay_exponent(logit[0], decay_scale))
                     staged[1, lane] = T.cast(K[t, h, lane], "float32")
                     staged[2, lane] = T.cast(A[t, h, lane], "float32")
                     staged[3, lane] = T.cast(B[t, h, lane], "float32")
@@ -798,7 +811,7 @@ def _prepare_sa_kernel(heads, has_bias, bias_dtype):
 
 
 @tilelang.jit(pass_configs=_PASSES, compile_flags=_COMPILE_FLAGS)
-def _adjoint_boundaries_kernel(heads, scale, has_bias, bias_dtype):
+def _adjoint_boundaries_kernel(heads, scale, has_bias, bias_dtype, decay_scale):
     n, batch = T.dynamic("n, batch")
     segments = n // _BACKWARD_SEGMENT + batch
 
@@ -831,7 +844,7 @@ def _adjoint_boundaries_kernel(heads, scale, has_bias, bias_dtype):
                     for pair in T.unroll(2):
                         key = pair * 32 + lane
                         _backward_logit(W, Bias, t, h, key, has_bias, logit)
-                        x[0, key] = T.exp2(_DECAY_EXP2 / (1.0 + T.exp2(-_LOG2E * logit[0])))
+                        x[0, key] = T.exp2(_decay_exponent(logit[0], decay_scale))
                         x[1, key] = T.cast(A[t, h, key], "float32")
                         x[2, key] = T.cast(B[t, h, key], "float32")
                         x[3, key] = T.cast(R[t, h, key], "float32")
@@ -862,7 +875,7 @@ def _replay_key_row(state, inputs, local, key):
 
 
 @tilelang.jit(pass_configs=_PASSES, compile_flags=_COMPILE_FLAGS)
-def _direct_backward_kernel(heads, scale, has_bias, bias_dtype, segmented):
+def _direct_backward_kernel(heads, scale, has_bias, bias_dtype, decay_scale, segmented):
     n, batch = T.dynamic("n, batch")
     slots = n // _CHECKPOINT + batch
     segments = n // _BACKWARD_SEGMENT + batch if segmented else batch
@@ -935,12 +948,17 @@ def _direct_backward_kernel(heads, scale, has_bias, bias_dtype, segmented):
                         t = chunk_start + local
                         _backward_logit(W, Bias, t, h, lane, has_bias, logit)
                         denom = 1.0 + T.exp2(-_LOG2E * logit[0])
-                        inputs[0, local, lane] = T.exp2(_DECAY_EXP2 / denom)
+                        exponent = (-_DEFAULT_DECAY_SCALE * _LOG2E) / denom if decay_scale == _DEFAULT_DECAY_SCALE else (
+                            _decay_exponent(logit[0], decay_scale)
+                        )
+                        inputs[0, local, lane] = T.exp2(exponent)
                         inputs[1, local, lane] = T.cast(K[t, h, lane], "float32")
                         inputs[2, local, lane] = T.cast(V[t, h, lane], "float32")
                         inputs[3, local, lane] = T.cast(B[t, h, lane], "float32")
                         inputs[4, local, lane] = SA[t, h, lane]
-                        inputs[5, local, lane] = 1.0 / denom
+                        inputs[5, local, lane] = 1.0 / denom if decay_scale == _DEFAULT_DECAY_SCALE else (
+                            _custom_decay_slope(logit[0], exponent, T.exp2(exponent))
+                        )
                     T.sync_threads()
                     windows = T.ceildiv(count, 2)
                     for reverse_window in T.serial(windows):
@@ -992,10 +1010,11 @@ def _direct_backward_kernel(heads, scale, has_bias, bias_dtype, segmented):
                                 da = T.fma(state[j], du[j], da)
                                 dkey[j] = T.fma(x[1, lane], du[j], decay * dkey[j])
                                 dvalue[j] = T.fma(x[1, j], dsa, inputs[0, local, j] * dvalue[j])
-                            sigmoid = inputs[5, local, lane]
+                            sigmoid = inputs[5, local, lane] if decay_scale == _DEFAULT_DECAY_SCALE else 0.0
                             Grad[0, t, h, lane] = T.cast(dr, "bfloat16")
                             Grad[1, t, h, lane] = T.cast(
-                                dw * (-_EXP_NEG_HALF * sigmoid * (1.0 - sigmoid) * decay), "bfloat16",
+                                dw * (-_DEFAULT_DECAY_SCALE * sigmoid * (1.0 - sigmoid) * decay
+                                      if decay_scale == _DEFAULT_DECAY_SCALE else inputs[5, local, lane]), "bfloat16",
                             )
                             Grad[2, t, h, lane] = T.cast(dk, "bfloat16")
                             Grad[3, t, h, lane] = T.cast(dv, "bfloat16")
@@ -1012,11 +1031,11 @@ def _direct_backward_kernel(heads, scale, has_bias, bias_dtype, segmented):
 def _direct_vjp(r, w, k, v, a, b, cu, bias, boundary, dy, ds, options, segmented):
     n, heads, dim = r.shape
     batch = ds.shape[0]
-    _, _, has_bias, bias_dtype = options
+    _, _, has_bias, bias_dtype, decay_scale = options
     sa = torch.empty_like(r, dtype=torch.float32)
     ds0 = torch.empty_like(ds)
     gradients = r.new_empty((6, n, heads, dim))
-    _prepare_sa_kernel(heads, has_bias, bias_dtype)(
+    _prepare_sa_kernel(heads, has_bias, bias_dtype, decay_scale)(
         w, k, v, a, b, cu, bias, boundary, sa,
     )
     incoming = ds.new_empty((n // _BACKWARD_SEGMENT + batch if segmented else 0, heads, dim, dim))
@@ -1039,6 +1058,7 @@ def _backward_kernel(
     has_bias: bool,
     has_status: bool = False,
     bias_dtype: str = "float32",
+    decay_scale: float = _DEFAULT_DECAY_SCALE,
 ):
     n, batch = T.dynamic("n, batch")
     checkpoints = n // _CHECKPOINT + batch
@@ -1138,9 +1158,7 @@ def _backward_kernel(
                                     ),
                                     "float32",
                                 )
-                            wv[key] = T.exp2(
-                                _DECAY_EXP2 / (1.0 + T.exp2(-_LOG2E * logits))
-                            )
+                            wv[key] = T.exp2(_decay_exponent(logits, decay_scale))
                             kv[key] = T.cast(K[token, h, key], "float32")
                             av[key] = T.cast(A[token, h, key], "float32")
                             bv[key] = T.cast(B[token, h, key], "float32")
@@ -1168,12 +1186,15 @@ def _backward_kernel(
                                     ),
                                     "float32",
                                 )
-                            denominator = 1.0 + T.exp2(-_LOG2E * logits)
-                            sigmoid = 1.0 / denominator
-                            wv[key] = T.exp2(_DECAY_EXP2 / denominator)
-                            dwv[key] = (
-                                -_EXP_NEG_HALF * sigmoid * (1.0 - sigmoid) * wv[key]
-                            )
+                            if decay_scale == _DEFAULT_DECAY_SCALE:
+                                denominator = 1.0 + T.exp2(-_LOG2E * logits)
+                                sigmoid = 1.0 / denominator
+                                wv[key] = T.exp2((-_DEFAULT_DECAY_SCALE * _LOG2E) / denominator)
+                                dwv[key] = -_DEFAULT_DECAY_SCALE * sigmoid * (1.0 - sigmoid) * wv[key]
+                            else:
+                                exponent = _decay_exponent(logits, decay_scale)
+                                wv[key] = T.exp2(exponent)
+                                dwv[key] = _custom_decay_slope(logits, exponent, wv[key])
                             kv[key] = T.cast(K[token, h, key], "float32")
                             av[key] = T.cast(A[token, h, key], "float32")
                             bv[key] = T.cast(B[token, h, key], "float32")
@@ -1257,6 +1278,7 @@ def _forward(
     save,
     block_values,
     prefetch_tokens,
+    decay_scale=_DEFAULT_DECAY_SCALE,
 ):
     n, heads, dim = r.shape
     batch = initial_state.shape[0]
@@ -1279,6 +1301,7 @@ def _forward(
         "bfloat16" if bias.dtype == torch.bfloat16 else "float32",
         prefetch_tokens,
         str(initial_state.dtype).removeprefix("torch."),
+        decay_scale=decay_scale,
     )(
         r,
         decay_logits,
@@ -1302,22 +1325,23 @@ class _Recurrent(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx, r, w, k, v, a, b, state, cu, bias, status, scale, block_values,
-        prefetch_tokens,
+        prefetch_tokens, decay_scale,
     ):
         output, final_state, boundary = _forward(
             r, w, k, v, a, b, state, cu, bias, status, scale, True, block_values,
-            prefetch_tokens,
+            prefetch_tokens, decay_scale,
         )
         ctx.save_for_backward(r, w, k, v, a, b, cu, bias, status, boundary)
         ctx.state_shape = state.shape
         ctx.scale = scale
+        ctx.decay_scale = decay_scale
         ctx.set_materialize_grads(False)
         return output, final_state
 
     @staticmethod
     def backward(ctx, grad_output, grad_final_state):
         gradients, ds0, dbias = _recurrent_vjp(ctx, grad_output, grad_final_state)
-        return *gradients.unbind(0), ds0, None, dbias, None, None, None, None
+        return *gradients.unbind(0), ds0, None, dbias, None, None, None, None, None
 
 
 def _recurrent_vjp(ctx, grad_output, grad_final_state):
@@ -1333,8 +1357,8 @@ def _recurrent_vjp(ctx, grad_output, grad_final_state):
     has_bias = bias.numel() != 0
     has_status = status.numel() != 0
     bias_dtype = "bfloat16" if bias.dtype == torch.bfloat16 else "float32"
-    options = heads, dim, ctx.scale, has_bias, has_status, bias_dtype
-    direct_options = heads, ctx.scale, has_bias, bias_dtype
+    options = heads, dim, ctx.scale, has_bias, has_status, bias_dtype, ctx.decay_scale
+    direct_options = heads, ctx.scale, has_bias, bias_dtype, ctx.decay_scale
     can_direct = dim == 64 and not has_status
     # The extra replay launch pays off on longer sequences.
     direct = can_direct and n >= max(4096, _CHECKPOINT * batch)
@@ -1382,6 +1406,7 @@ def _check_inputs(
     batch,
     *,
     inference=False,
+    decay_scale=_DEFAULT_DECAY_SCALE,
 ):
     geometry = decay_logits if r is None else r
     reference = "decay_logits" if r is None else "r"
@@ -1418,6 +1443,8 @@ def _check_inputs(
         raise ValueError("cu_seqlens must be contiguous CUDA int32 with shape [B+1]")
     if not math.isfinite(scale):
         raise ValueError("scale must be finite")
+    if not math.isfinite(decay_scale) or decay_scale <= 0:
+        raise ValueError("decay_scale must be finite and positive")
     if block_values not in (32, 64):
         raise ValueError("block_values must be 32 or 64")
     if prefetch_tokens not in (1, 4):
@@ -1469,6 +1496,7 @@ def _infer_recurrent(
     *,
     scale=1.0,
     decay_bias=None,
+    decay_scale=_DEFAULT_DECAY_SCALE,
     block_values=None,
     prefetch_tokens=None,
     row_order=None,
@@ -1506,7 +1534,9 @@ def _infer_recurrent(
         1 if prefetch_tokens is None else prefetch_tokens,
         batch,
         inference=True,
+        decay_scale=decay_scale,
     )
+    decay_scale = float(decay_scale)
 
     tokens, heads, dim = geometry.shape
     device = geometry.device
@@ -1555,6 +1585,10 @@ def _infer_recurrent(
             phase = status[:0].view(0, heads)
         else:
             log, phase = delta_buffers
+        # Compact records store biased BF16 logits and replay with the default
+        # transform. Custom calls consume pending records and write back state.
+        if log.shape[2] == _DELTALOG_COMPACT_FIELDS and decay_scale != _DEFAULT_DECAY_SCALE:
+            append_log = False
         alternate = append_log and batch >= 128
         reverse = status.new_empty(1) if alternate else status[:0]
         if alternate:
@@ -1562,7 +1596,7 @@ def _infer_recurrent(
         config = (
             heads, float(scale), "bfloat16" if bias.dtype == torch.bfloat16 else "float32",
             bias.numel() != 0, order.numel() != 0, delta_buffers is not None, append_log, alternate,
-            4 if batch >= 4 and order.numel() else 0, log.shape[2],
+            4 if batch >= 4 and order.numel() else 0, log.shape[2], decay_scale,
         )
         tensors = (kernel_r, decay_logits, k, v, a, b, state_pool, cu_seqlens, bias, status, state_indices,
                    kernel_y, order, log, phase, reverse,
@@ -1604,6 +1638,7 @@ def _infer_recurrent(
         checkpoint_interval=checkpoint_interval,
         write_output=write_output,
         spec_width=spec_width,
+        decay_scale=decay_scale,
     )(
         kernel_r,
         decay_logits,
@@ -1628,46 +1663,51 @@ def _compiled_recurrent(
     r: torch.Tensor, w: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     a: torch.Tensor, b: torch.Tensor, state: torch.Tensor, cu: torch.Tensor,
     bias: torch.Tensor, status: torch.Tensor, scale: float,
-    block_values: int | None, prefetch_tokens: int | None, save: bool,
+    block_values: int | None, prefetch_tokens: int | None, save: bool, decay_scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     block_values, prefetch_tokens = _recurrent_config(
         r, state.shape[0], block_values, prefetch_tokens,
     )
     return _forward(r, w, k, v, a, b, state, cu, bias, status,
-                    scale, save, block_values, prefetch_tokens)
+                    scale, save, block_values, prefetch_tokens, decay_scale)
 
 
 @_compiled_recurrent.register_fake
-def _compiled_recurrent_fake(r, w, k, v, a, b, state, cu, bias, status, scale, block_values, prefetch_tokens, save):
+def _compiled_recurrent_fake(
+    r, w, k, v, a, b, state, cu, bias, status, scale, block_values, prefetch_tokens, save, decay_scale,
+):
     boundary = state.new_empty((r.shape[0] // _CHECKPOINT + state.shape[0] if save else 0, *state.shape[1:]))
     return torch.empty_like(v), torch.empty_like(state), boundary
 
 
 def _compiled_recurrent_context(ctx, inputs, output):
-    r, w, k, v, a, b, state, cu, bias, status, scale, _, _, _ = inputs
+    r, w, k, v, a, b, state, cu, bias, status, scale, _, _, _, decay_scale = inputs
     ctx.save_for_backward(r, w, k, v, a, b, cu, bias, status, output[2])
-    ctx.state_shape, ctx.scale = state.shape, scale
+    ctx.state_shape, ctx.scale, ctx.decay_scale = state.shape, scale, decay_scale
     ctx.set_materialize_grads(False)
     ctx.mark_non_differentiable(output[2])
 
 
 @torch.library.custom_op(
     "flashrwkv2::tmix_wkv7_backward", mutates_args=(),
-    schema="(Tensor? dy, Tensor? ds, Tensor[] saved, SymInt[] state_shape, float scale) -> (Tensor, Tensor, Tensor?)",
+    schema="(Tensor? dy, Tensor? ds, Tensor[] saved, SymInt[] state_shape, float scale, float decay_scale) -> (Tensor, Tensor, Tensor?)",
 )
-def _compiled_recurrent_vjp(dy, ds, saved, state_shape, scale):
-    return _recurrent_vjp(_AutogradContext(saved_tensors=saved, state_shape=state_shape, scale=scale), dy, ds)
+def _compiled_recurrent_vjp(dy, ds, saved, state_shape, scale, decay_scale):
+    ctx = _AutogradContext(saved_tensors=saved, state_shape=state_shape, scale=scale, decay_scale=decay_scale)
+    return _recurrent_vjp(ctx, dy, ds)
 
 
 @_compiled_recurrent_vjp.register_fake
-def _compiled_recurrent_vjp_fake(dy, ds, saved, state_shape, scale):
+def _compiled_recurrent_vjp_fake(dy, ds, saved, state_shape, scale, decay_scale):
     r, _, _, _, _, _, _, bias, _, _ = saved
     return r.new_empty((6, *r.shape)), r.new_empty(state_shape, dtype=torch.float32), torch.empty_like(bias) if bias.numel() else None
 
 
 def _compiled_recurrent_backward(ctx, dy, ds, unused_boundary):
-    gradients, ds0, dbias = _compiled_recurrent_vjp(dy, ds, list(ctx.saved_tensors), list(ctx.state_shape), ctx.scale)
-    return *gradients.unbind(0), ds0, None, dbias, None, None, None, None, None
+    gradients, ds0, dbias = _compiled_recurrent_vjp(
+        dy, ds, list(ctx.saved_tensors), list(ctx.state_shape), ctx.scale, ctx.decay_scale,
+    )
+    return *gradients.unbind(0), ds0, None, dbias, None, None, None, None, None, None
 
 
 _compiled_recurrent.register_autograd(_compiled_recurrent_backward, setup_context=_compiled_recurrent_context)
@@ -1685,6 +1725,7 @@ def tmix_wkv7_recurrent(
     *,
     scale: float = 1.0,
     decay_bias: torch.Tensor | None = None,
+    decay_scale: float = _DEFAULT_DECAY_SCALE,
     block_values: int | None = None,
     prefetch_tokens: int | None = None,
     _status: torch.Tensor | None = None,
@@ -1696,6 +1737,7 @@ def tmix_wkv7_recurrent(
     Empty sequences preserve their initial state.  Optional BF16/FP32 decay bias
     ``[H,D]`` or ``[H*D]`` is added in FP32 and rounded to BF16 before the
     retention transform, matching a prepare stage that materializes logits.
+    Retention is ``exp(-decay_scale * sigmoid(logits))`` with finite, positive ``decay_scale``.
     State is functional: the caller-owned initial state is never mutated.
 
     ``block_values`` chooses independent value columns per CTA, leaving the
@@ -1718,14 +1760,17 @@ def tmix_wkv7_recurrent(
         64 if block_values is None else block_values,
         1 if prefetch_tokens is None else prefetch_tokens,
         batch,
+        decay_scale=decay_scale,
     )
+    decay_scale = float(decay_scale)
     if torch.compiler.is_compiling():
         status = _status if _status is not None else r.new_empty(0, dtype=torch.int32)
         save = torch.is_grad_enabled() and any(value.requires_grad for value in (r, decay_logits, k, v, a, b, initial_state))
         if decay_bias is not None:
             save = save or (torch.is_grad_enabled() and decay_bias.requires_grad)
         return _compiled_recurrent(r, decay_logits, k, v, a, b, initial_state, cu_seqlens,
-                                   _bias_tensor(r, decay_bias), status, float(scale), block_values, prefetch_tokens, save)[:2]
+                                   _bias_tensor(r, decay_bias), status, float(scale), block_values, prefetch_tokens,
+                                   save, decay_scale)[:2]
     block_values, prefetch_tokens = _recurrent_config(
         r, batch, block_values, prefetch_tokens,
     )
@@ -1737,8 +1782,8 @@ def tmix_wkv7_recurrent(
     )
     inputs = (r, decay_logits, k, v, a, b, initial_state, cu_seqlens, bias, status)
     if torch.is_grad_enabled() and any(value.requires_grad for value in inputs):
-        return _Recurrent.apply(*inputs, float(scale), block_values, prefetch_tokens)
-    return _forward(*inputs, float(scale), False, block_values, prefetch_tokens)[:2]
+        return _Recurrent.apply(*inputs, float(scale), block_values, prefetch_tokens, decay_scale)
+    return _forward(*inputs, float(scale), False, block_values, prefetch_tokens, decay_scale)[:2]
 
 
 __all__ = ["tmix_wkv7_recurrent"]

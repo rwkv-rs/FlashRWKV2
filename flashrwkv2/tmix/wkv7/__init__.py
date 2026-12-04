@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 
+_DEFAULT_DECAY_SCALE = math.exp(-0.5)
 _SUPPORTED_HEAD_DIMS = (64, 128, 256)
 _FP16_SERVING_HEADS = (40, 64)
 _DELTALOG_STANDARD_FIELDS = 5
@@ -343,7 +346,7 @@ def _validate_launch_max_seqlen(max_seqlen: int | None) -> int:
 
 def _infer_forward_varlen(
     r, decay_logits, k, v, a, b, *,
-    state, cu_seqlens, state_indices, scale=1.0, decay_bias=None,
+    state, cu_seqlens, state_indices, scale, decay_bias, decay_scale,
     max_seqlen=None, validated_metadata=None, state_dtype, save, boundaries, checkpoint_interval,
     spec_state_indices, prev_accepted_idx, seq_accepted_lens,
 ):
@@ -378,7 +381,7 @@ def _infer_forward_varlen(
         append = torch.cuda.get_device_capability(geometry.device) == (12, 0)
     return _infer_recurrent(
         r, decay_logits, k, v, a, b, state._state_pool, cu_seqlens, state_indices, status,
-        scale=scale, decay_bias=decay_bias, row_order=ticket._row_order(),
+        scale=scale, decay_bias=decay_bias, decay_scale=decay_scale, row_order=ticket._row_order(),
         delta_buffers=delta, append_log=append, save=save, boundaries=boundaries,
         checkpoint_interval=checkpoint_interval, speculative=speculative,
     )
@@ -391,16 +394,21 @@ def infer_tmix_wkv7_recurrent_fp32io16_forward_varlen(
     *,
     state: _TmixWkv7RecurrentState, cu_seqlens: torch.Tensor, state_indices: torch.Tensor,
     scale: float = 1.0, decay_bias: torch.Tensor | None = None, max_seqlen: int | None = None,
+    decay_scale: float = _DEFAULT_DECAY_SCALE,
     validated_metadata: object | None = None, save: bool = False, boundaries: torch.Tensor | None = None,
     checkpoint_interval: int = 16,
     spec_state_indices: torch.Tensor | None = None,
     prev_accepted_idx: torch.Tensor | None = None,
     seq_accepted_lens: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor | None, torch.Tensor] | None:
-    """Update FP32 WKV7 state in place. Pass ``r=None`` to skip the token output."""
+    """Update FP32 WKV7 state using ``exp(-decay_scale * sigmoid(w))`` for retention.
+
+    Pass ``r=None`` to skip the token output.
+    """
     return _infer_forward_varlen(
         r, decay_logits, k, v, a, b, state=state, cu_seqlens=cu_seqlens, state_indices=state_indices,
         scale=scale, decay_bias=decay_bias, max_seqlen=max_seqlen, validated_metadata=validated_metadata,
+        decay_scale=decay_scale,
         state_dtype=torch.float32, save=save, boundaries=boundaries, checkpoint_interval=checkpoint_interval,
         spec_state_indices=spec_state_indices, prev_accepted_idx=prev_accepted_idx, seq_accepted_lens=seq_accepted_lens,
     )
@@ -413,16 +421,21 @@ def infer_tmix_wkv7_recurrent_fp16_forward_varlen(
     *,
     state: _TmixWkv7RecurrentState, cu_seqlens: torch.Tensor, state_indices: torch.Tensor,
     scale: float = 1.0, decay_bias: torch.Tensor | None = None, max_seqlen: int | None = None,
+    decay_scale: float = _DEFAULT_DECAY_SCALE,
     validated_metadata: object | None = None, save: bool = False, boundaries: torch.Tensor | None = None,
     checkpoint_interval: int = 16,
     spec_state_indices: torch.Tensor | None = None,
     prev_accepted_idx: torch.Tensor | None = None,
     seq_accepted_lens: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor | None, torch.Tensor] | None:
-    """Update FP16 WKV7 state with per-token rounding. Pass ``r=None`` to skip the token output."""
+    """Update WKV7 state using ``exp(-decay_scale * sigmoid(w))`` and per-token FP16 rounding.
+
+    Pass ``r=None`` to skip the token output.
+    """
     return _infer_forward_varlen(
         r, decay_logits, k, v, a, b, state=state, cu_seqlens=cu_seqlens, state_indices=state_indices,
         scale=scale, decay_bias=decay_bias, max_seqlen=max_seqlen, validated_metadata=validated_metadata,
+        decay_scale=decay_scale,
         state_dtype=torch.float16, save=save, boundaries=boundaries, checkpoint_interval=checkpoint_interval,
         spec_state_indices=spec_state_indices, prev_accepted_idx=prev_accepted_idx, seq_accepted_lens=seq_accepted_lens,
     )
@@ -433,6 +446,7 @@ def rl_infctx_tmix_wkv7_recurrent_bf16(
     *,
     state_pool: torch.Tensor, cu_seqlens: torch.Tensor, state_indices: torch.Tensor | None = None,
     scale: float = 1.0, decay_bias: torch.Tensor | None = None,
+    decay_scale: float = _DEFAULT_DECAY_SCALE,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Differentiable packed WKV7 over a slot-indexed FP32 ``state_pool``; unselected slots stay unchanged."""
     from ..._internal.state import check_cuda_condition
@@ -453,7 +467,8 @@ def rl_infctx_tmix_wkv7_recurrent_bf16(
     check_cuda_condition(~invalid_lengths, "cu_seqlens must be nondecreasing and span [0,N]")
     if state_indices is None:
         return tmix_wkv7_recurrent(
-            r, decay_logits, k, v, a, b, state_pool, cu_seqlens, scale=scale, decay_bias=decay_bias,
+            r, decay_logits, k, v, a, b, state_pool, cu_seqlens,
+            scale=scale, decay_bias=decay_bias, decay_scale=decay_scale,
         )
     if (
         state_indices.ndim != 1
@@ -472,7 +487,7 @@ def rl_infctx_tmix_wkv7_recurrent_bf16(
     indices = state_indices.long()
     output, final = tmix_wkv7_recurrent(
         r, decay_logits, k, v, a, b, state_pool.index_select(0, indices), cu_seqlens,
-        scale=scale, decay_bias=decay_bias,
+        scale=scale, decay_bias=decay_bias, decay_scale=decay_scale,
     )
     return output, state_pool.index_copy(0, indices, final)
 

@@ -10,6 +10,8 @@ import torch
 
 from flashrwkv2.tmix.wkv7.tilelang import _infer_recurrent, tmix_wkv7_recurrent
 
+_LEGACY_DECAY_SCALE = math.exp(-0.5)
+
 pytestmark = [
     pytest.mark.cuda,
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required"),
@@ -131,14 +133,17 @@ def _case(dim, lengths, *, requires_grad=False, logits=-2.0):
     return values, state, cu, bias
 
 
-def _reference(values, initial, lengths, bias, scale, *, state_dtype=None, dtype=torch.float32):
+def _reference(
+    values, initial, lengths, bias, scale, *,
+    state_dtype=None, dtype=torch.float32, decay_scale=_LEGACY_DECAY_SCALE,
+):
     """Mathematical recurrence with explicit token and state rounding boundaries."""
     r, logits, k, v, a, b = (value.to(dtype) for value in values)
     if bias is not None:
         logits = (logits + bias).to(torch.bfloat16).to(dtype)
     # Use the mathematical exp/sigmoid formula, independently of the kernel's
     # exp2 implementation. The tiny activation error is below BF16 VJP noise.
-    retention = torch.exp(-math.exp(-0.5) * torch.sigmoid(logits))
+    retention = torch.exp(-decay_scale * torch.sigmoid(logits))
     outputs, final_states = [], []
     offset = 0
     for sequence, length in enumerate(lengths):
@@ -159,6 +164,146 @@ def _reference(values, initial, lengths, bias, scale, *, state_dtype=None, dtype
         offset += length
     output = torch.stack(outputs) if outputs else torch.empty_like(values[0])
     return output, torch.stack(final_states)
+
+
+@pytest.mark.parametrize("dim", [64, 128])
+@pytest.mark.parametrize("decay_scale", [_LEGACY_DECAY_SCALE, 4.0, 8.0])
+def test_recurrent_decay_scale(dim, decay_scale):
+    from flashrwkv2 import (
+        infer_tmix_wkv7_recurrent_fp32io16_forward_varlen,
+        prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor,
+        pretrain_tmix_wkv7_recurrent_bf16,
+        rl_infctx_tmix_wkv7_recurrent_bf16,
+    )
+
+    lengths = (1, 17)
+    values, initial, cu, bias = _case(dim, lengths, requires_grad=True, logits=-0.5)
+    inputs = (*values, initial, bias)
+    options = dict(initial_state=initial, cu_seqlens=cu, decay_bias=bias, return_final_state=True, scale=0.75)
+    actual = pretrain_tmix_wkv7_recurrent_bf16(*values, **options, decay_scale=decay_scale)
+    generator = torch.Generator(device=initial.device).manual_seed(123)
+    upstream = tuple(torch.randn(result.shape, dtype=result.dtype, device=result.device, generator=generator)
+                     for result in actual)
+    if decay_scale == _LEGACY_DECAY_SCALE:
+        # One active value column avoids nondeterministic atomic summation in the VJP.
+        for gradient in upstream:
+            gradient[..., 1:] = 0
+    gradients = torch.autograd.grad(actual, inputs, upstream)
+    if decay_scale == _LEGACY_DECAY_SCALE:
+        implicit = pretrain_tmix_wkv7_recurrent_bf16(*values, **options)
+        implicit_grads = torch.autograd.grad(implicit, inputs, upstream)
+        assert all(torch.equal(a, b) for a, b in zip((*actual, *gradients), (*implicit, *implicit_grads), strict=True))
+
+    reference_inputs = tuple(t.detach().requires_grad_() for t in inputs)
+    expected = _reference(reference_inputs[:6], reference_inputs[6], lengths, reference_inputs[7], 0.75,
+                          decay_scale=decay_scale)
+    reference_gradients = torch.autograd.grad(expected, reference_inputs, upstream)
+    torch.testing.assert_close(actual[0], expected[0], atol=2e-4, rtol=8e-3)
+    torch.testing.assert_close(actual[1], expected[1], atol=2e-7, rtol=2e-5)
+    for result, reference in zip(gradients, reference_gradients, strict=True):
+        torch.testing.assert_close(result, reference, atol=5e-5, rtol=2e-2)
+
+    pool = initial.detach().flip(0)
+    slots = torch.tensor([1, 0], device=cu.device, dtype=cu.dtype)
+    if dim == 128 and decay_scale == 8.0:
+        rollout = torch.compile(rl_infctx_tmix_wkv7_recurrent_bf16, backend="aot_eager", fullgraph=True)
+        rolled, final = rollout(
+            *values, state_pool=pool, cu_seqlens=cu, state_indices=slots,
+            decay_bias=bias, scale=0.75, decay_scale=decay_scale,
+        )
+        compiled_grads = torch.autograd.grad((rolled, final.flip(0)), (*values, bias), upstream)
+        assert torch.equal(rolled, actual[0])
+        assert torch.equal(final.flip(0), actual[1])
+        for result, reference in zip(compiled_grads, (*gradients[:6], gradients[-1]), strict=True):
+            torch.testing.assert_close(result, reference, atol=2e-5, rtol=1e-2)
+
+    state = prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor(pool)
+    inferred = infer_tmix_wkv7_recurrent_fp32io16_forward_varlen(
+        *values, state=state, cu_seqlens=cu, state_indices=slots,
+        scale=0.75, decay_bias=bias, decay_scale=decay_scale,
+    )
+    assert torch.equal(inferred, actual[0])
+    assert torch.equal(pool.flip(0), actual[1])
+
+
+def test_large_finite_recurrent_decay_scale():
+    decay_scale = math.nextafter(math.inf, 0.0)
+    values = [torch.zeros(1, 1, 64, device="cuda", dtype=torch.bfloat16) for _ in range(6)]
+    values[1][..., :3] = values[1].new_tensor([-712, -704, 0])
+    values[1].requires_grad_()
+    initial = torch.ones(1, 1, 64, 64, device="cuda")
+    cu = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    _, state = tmix_wkv7_recurrent(*values, initial, cu, decay_scale=decay_scale)
+    (gradient,) = torch.autograd.grad(state.sum(), values[1])
+
+    logits = values[1].detach().double().requires_grad_()
+    magnitude = torch.exp(math.log(decay_scale) - torch.nn.functional.softplus(-logits))
+    decay = torch.exp(-magnitude)
+    (expected_gradient,) = torch.autograd.grad(decay.sum() * 64, logits)
+    torch.testing.assert_close(state[..., 0], decay.float(), atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(gradient, expected_gradient.bfloat16(), atol=1e-6, rtol=1e-2)
+
+
+@pytest.mark.parametrize("decay_scale", [0.0, -1.0, math.nan, math.inf, -math.inf])
+def test_invalid_recurrent_decay_scale(decay_scale):
+    from flashrwkv2 import (
+        infer_tmix_wkv7_recurrent_fp16_forward_varlen,
+        infer_tmix_wkv7_recurrent_fp32io16_forward_varlen,
+        prepare_tmix_wkv7_recurrent_fp16_state_from_tensor,
+        prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor,
+        pretrain_tmix_wkv7_recurrent_bf16,
+        rl_infctx_tmix_wkv7_recurrent_bf16,
+    )
+
+    values, initial, cu, _ = _case(64, (1,))
+    slots = cu[:1]
+    options = dict(cu_seqlens=cu, decay_scale=decay_scale)
+    for op, state_options in (
+        (tmix_wkv7_recurrent, dict(initial_state=initial)),
+        (pretrain_tmix_wkv7_recurrent_bf16, dict(initial_state=initial)),
+        (rl_infctx_tmix_wkv7_recurrent_bf16, dict(state_pool=initial, state_indices=slots)),
+        (infer_tmix_wkv7_recurrent_fp32io16_forward_varlen,
+         dict(state=prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor(initial), state_indices=slots)),
+        (infer_tmix_wkv7_recurrent_fp16_forward_varlen,
+         dict(state=prepare_tmix_wkv7_recurrent_fp16_state_from_tensor(initial.half()), state_indices=slots)),
+    ):
+        with pytest.raises(ValueError, match="decay_scale must be finite and positive"):
+            op(*values, **state_options, **options)
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_fp16_deltalog_supports_changing_decay_scale(monkeypatch, compact):
+    from flashrwkv2 import (
+        infer_tmix_wkv7_recurrent_fp16_forward_varlen,
+        prepare_tmix_wkv7_recurrent_fp16_state_from_tensor,
+    )
+    from flashrwkv2.tmix import wkv7
+
+    batch, heads, dim = 16, 64, 64
+    props = torch.cuda.get_device_properties()
+    monkeypatch.setattr(wkv7, "_COMPACT_DELTALOG_DEVICE",
+                        (props.major, props.minor, props.multi_processor_count) if compact else None)
+    generator = torch.Generator(device="cuda").manual_seed(173041)
+    initial = torch.randn(batch, heads, dim, dim, device="cuda", generator=generator).mul_(0.02).half()
+    pool = initial.clone()
+    state = prepare_tmix_wkv7_recurrent_fp16_state_from_tensor(pool)
+    slots = torch.arange(batch, device="cuda", dtype=torch.int32)
+    cu = torch.arange(batch + 1, device="cuda", dtype=torch.int32)
+    for index, decay_scale in enumerate((_LEGACY_DECAY_SCALE, 8.0, 4.0, _LEGACY_DECAY_SCALE)):
+        values = [
+            torch.randn(batch, heads, dim, device="cuda", generator=generator).mul_(std).add_(mean).bfloat16()
+            for std, mean in ((.1, 0), (.2, -1), (.03, 0), (.03, 0), (.03, 0), (.03, 0))
+        ]
+        actual = infer_tmix_wkv7_recurrent_fp16_forward_varlen(
+            *values, state=state, cu_seqlens=cu, state_indices=slots, decay_scale=decay_scale,
+        )
+        expected, initial = _reference(values, initial, (1,) * batch, None, 1.0,
+                                       state_dtype=torch.float16, decay_scale=decay_scale)
+        torch.testing.assert_close(actual, expected, atol=3e-4, rtol=9e-3)
+        if index == 0 or (index == 2 and not compact):
+            assert torch.count_nonzero(state._delta[1]) > 0
+    state.materialize_slots_(slots)
+    torch.testing.assert_close(pool, initial, atol=3e-5, rtol=3e-3)
 
 
 @pytest.mark.parametrize(("heads", "output_hash", "state_hash"), [
@@ -325,17 +470,21 @@ def test_recurrent_independent_vjp(dim, logits, cotangent, prefetch_tokens):
         )
 
 
-@pytest.mark.parametrize(("lengths", "logits"), [((0, 4097, 33), -2.0), ((3, 4129), -8.0)])
-def test_recurrent_direct_vjp_matches_checkpoint_replay(lengths, logits):
+@pytest.mark.parametrize(("lengths", "logits", "decay_scale"), [
+    ((0, 4097, 33), -2.0, _LEGACY_DECAY_SCALE),
+    ((3, 4129), -8.0, _LEGACY_DECAY_SCALE),
+    ((0, 4097, 33), -2.0, 8.0),
+])
+def test_recurrent_direct_vjp_matches_checkpoint_replay(lengths, logits, decay_scale):
     from utils import assert_relative_rmse
 
     values, state, cu, bias = _case(64, lengths, requires_grad=True, logits=logits)
     dy = torch.randn_like(values[0])
     ds = torch.randn_like(state)
     status = torch.tensor([0, values[0].shape[0], len(lengths)], device=cu.device, dtype=cu.dtype)
-    candidate = tmix_wkv7_recurrent(*values, state, cu, decay_bias=bias, scale=.75)
+    candidate = tmix_wkv7_recurrent(*values, state, cu, decay_bias=bias, scale=.75, decay_scale=decay_scale)
     reference = tmix_wkv7_recurrent(
-        *values, state, cu, decay_bias=bias, scale=.75, _status=status,
+        *values, state, cu, decay_bias=bias, scale=.75, decay_scale=decay_scale, _status=status,
     )
     for actual, expected in zip(candidate, reference, strict=True):
         assert torch.equal(actual, expected)
