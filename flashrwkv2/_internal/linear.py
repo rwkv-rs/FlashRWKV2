@@ -12,6 +12,7 @@ from numbers import Real
 
 import torch
 from torch.autograd.function import once_differentiable
+from torch.utils.weak import WeakIdKeyDictionary
 
 from .execution import _AutogradContext, _fixed_strategy_device, device_class, workload_bucket
 
@@ -19,6 +20,8 @@ _PASS_CONFIG = {"tl.disable_wgmma": True, "tl.enable_fast_math": False}
 _DEFAULT_CONFIG = (16, 64, 2, 32)
 _TUNED_CONFIGS = {}
 _COMPILED_KERNELS = {}
+# WeakKeyDictionary compares tensor keys elementwise. Use PyTorch's identity variant.
+_FROZEN_WEIGHTS_FP32 = WeakIdKeyDictionary()
 
 
 def _matmul_program(
@@ -317,12 +320,22 @@ def linear_weight_vjp_fp32(dy, x, *, out=None):
     return out.addmm_(dy.t(), x.float())
 
 
-def linear_input_vjp(dy, weight):
+def _cached_frozen_weight_fp32(weight: torch.Tensor) -> torch.Tensor:
+    key = (weight._version, weight.device, weight.shape)
+    entry = _FROZEN_WEIGHTS_FP32.get(weight)
+    if entry is not None and entry[:3] == key:
+        return entry[3]
+    fp32 = weight.detach().float()
+    _FROZEN_WEIGHTS_FP32[weight] = (*key, fp32)
+    return fp32
+
+
+def linear_input_vjp(dy, weight, *, weight_fp32: torch.Tensor | None = None):
     """Return the BF16 input VJP, preserving the individual linear cast edge."""
     dy = dy.contiguous()
     if dy.dtype == torch.bfloat16:
         return _forward(dy, weight.t(), None, torch.bfloat16)
-    return torch.mm(dy, weight.float()).to(torch.bfloat16)
+    return torch.mm(dy, weight.float() if weight_fp32 is None else weight_fp32).to(torch.bfloat16)
 
 
 class _Linear(torch.autograd.Function):
@@ -746,7 +759,35 @@ def validate_head_loss_inputs(
         raise ValueError("chunk_rows must be a positive integer")
 
 
-def chunked_head_backward(hidden, weight, a, b, scale, use_nora, chunk_rows, needs_grad, compute_dy):
+def _head_chunks(total_rows, chunk_rows, valid_idx):
+    if valid_idx is None:
+        for start in range(0, total_rows, chunk_rows):
+            yield start, min(start + chunk_rows, total_rows), None, None
+        return
+
+    # Token rows are the K dimension of parameter VJPs. Preserve their positions
+    # within each original chunk, including the zero contributions of ignored rows.
+    ends = torch.arange(chunk_rows, total_rows + chunk_rows, chunk_rows, device=valid_idx.device)
+    start = 0
+    for chunk, stop in enumerate(torch.searchsorted(valid_idx, ends).tolist()):
+        if stop > start:
+            offset = chunk * chunk_rows
+            size = min(chunk_rows, total_rows - offset)
+            indices = valid_idx[start:stop] - offset if stop - start < size else None
+            yield start, stop, indices, size
+            start = stop
+
+
+def _head_parameter_vjp(dy, x, out, indices, size):
+    if indices is not None:
+        dy = dy.new_zeros((size, dy.shape[1])).index_copy_(0, indices, dy)
+        x = x.new_zeros((size, x.shape[1])).index_copy_(0, indices, x)
+    linear_weight_vjp_fp32(dy, x, out=out)
+
+
+def chunked_head_backward(
+    hidden, weight, a, b, scale, use_nora, chunk_rows, needs_grad, compute_dy, *, valid_idx=None, total_rows=None,
+):
     """Run chunked LM-head VJP over rows with FP32 parameter/adapter accumulation."""
     need_x, need_w, _, need_a, need_b = needs_grad[:5]
     rows = hidden.view(-1, hidden.shape[-1])
@@ -761,25 +802,32 @@ def chunked_head_backward(hidden, weight, a, b, scale, use_nora, chunk_rows, nee
         else:
             a_compute = a.to(torch.bfloat16)
         b_compute = b.to(torch.bfloat16)
-    for start in range(0, rows.shape[0], chunk_rows):
-        stop = min(start + chunk_rows, rows.shape[0])
+    weight_fp32 = None
+    if need_x and weight.dtype != torch.float32:
+        # Capture the cast itself when replay cannot recheck the weight version.
+        weight_fp32 = (
+            weight.float() if need_w or torch.cuda.is_current_stream_capturing() else _cached_frozen_weight_fp32(weight)
+        )
+    if valid_idx is None or not (need_w or need_a or need_b):
+        total_rows, valid_idx = rows.shape[0], None
+    for start, stop, indices, size in _head_chunks(total_rows, chunk_rows, valid_idx):
         x = rows[start:stop]
         dy = compute_dy(x, start, stop, a_compute, b_compute)
         if need_x:
-            dx[start:stop] = linear_input_vjp(dy, weight)
+            dx[start:stop] = linear_input_vjp(dy, weight, weight_fp32=weight_fp32)
         if need_w:
-            linear_weight_vjp_fp32(dy, x, out=dw)
+            _head_parameter_vjp(dy, x, dw, indices, size)
         if a is not None and (need_x or need_a or need_b):
             dy.mul_(scale)
             if need_b:
-                linear_weight_vjp_fp32(dy, linear(x, a_compute), out=db)
+                _head_parameter_vjp(dy, linear(x, a_compute), db, indices, size)
             if need_x or need_a:
                 dfeatures = linear_input_vjp(dy, b_compute)
                 if need_x:
                     # Base and adapter input gradients each cross a BF16 edge.
                     dx[start:stop].add_(linear_input_vjp(dfeatures, a_compute))
                 if need_a:
-                    linear_weight_vjp_fp32(dfeatures, x, out=da)
+                    _head_parameter_vjp(dfeatures, x, da, indices, size)
         del dy
     if need_a:
         da = nora_backward(da, a, inverse, column_norm) if use_nora else da.to(torch.bfloat16).to(a.dtype)

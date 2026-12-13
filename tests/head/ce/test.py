@@ -2,11 +2,79 @@
 
 from __future__ import annotations
 
+import weakref
+
 import pytest
 import torch
 from torch.nn import functional
 
 from flashrwkv2.head.ce import pretrain_head_ce_bf16
+
+
+def test_frozen_head_fp32_cache_tracks_mutation_and_weight_lifetime():
+    from flashrwkv2._internal.linear import _cached_frozen_weight_fp32
+
+    weight = torch.arange(24, dtype=torch.bfloat16).reshape(6, 4)
+    cached = _cached_frozen_weight_fp32(weight)
+    assert cached is _cached_frozen_weight_fp32(weight)
+    assert cached.dtype == torch.float32 and torch.equal(cached, weight.float())
+    weight.add_(1)
+    updated = _cached_frozen_weight_fp32(weight)
+    assert updated is not cached and torch.equal(updated, weight.float())
+    assert updated is _cached_frozen_weight_fp32(weight)
+    ref = weakref.ref(updated)
+    del updated, weight
+    assert ref() is None
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("mask", ["none", "partial", "all"])
+@pytest.mark.parametrize("adapter", [None, "lora", "nora"])
+@pytest.mark.parametrize("train_weight", [False, True])
+def test_head_ce_compacts_only_active_rows(monkeypatch, mask, adapter, train_weight):
+    from flashrwkv2.head import ce
+
+    torch.manual_seed(303)
+    hidden = (torch.randn(2, 19, 64, device="cuda") * 0.1).bfloat16().requires_grad_()
+    weight = (torch.randn(4096, 64, device="cuda") * 0.02).bfloat16().requires_grad_(train_weight)
+    a = b = None
+    if adapter:
+        a = (torch.randn(16, 64, device="cuda") * 0.02).requires_grad_()
+        b = (torch.randn(4096, 16, device="cuda") * 0.01).requires_grad_()
+    inputs = tuple(t for t in (hidden, weight, a, b) if t is not None and t.requires_grad)
+    targets = torch.randint(4096, (2, 19), device="cuda")
+    if mask == "partial":
+        targets.view(-1)[::3] = -100
+        targets.view(-1)[17:34] = -100  # An entire backward chunk.
+    elif mask == "all":
+        targets.fill_(-100)
+    grad = torch.randn_like(targets, dtype=torch.float32)
+    # Keep all rows in the reference projection and mask the resulting loss.
+    ignored = targets == -100
+    expected = pretrain_head_ce_bf16(
+        hidden, weight, targets.masked_fill(ignored, 0), lora_a=a, lora_b=b, lora_scale=0.75,
+        use_nora=adapter == "nora", chunk_rows=9, backward_chunk_rows=17,
+    ).masked_fill(ignored, 0)
+    expected_grads = torch.autograd.grad(expected, inputs, grad)
+
+    counts = []
+    project = ce._vocab_logits
+
+    def record_rows(x, *args):
+        counts.append(x.shape[0])
+        return project(x, *args)
+
+    monkeypatch.setattr(ce, "_vocab_logits", record_rows)
+    active = (~ignored).sum().item()
+    loss, logsum, maximum = ce._compiled_head_loss(hidden, weight, targets, a, b, 0.75, adapter == "nora", 9, 17)
+    assert logsum.shape == maximum.shape == (targets.numel(),)
+    assert sum(counts) == active
+    counts.clear()
+    actual_grads = torch.autograd.grad(loss, inputs, grad)
+    assert sum(counts) == active
+    torch.testing.assert_close((loss, actual_grads), (expected, expected_grads), atol=0, rtol=0)
+    assert torch.count_nonzero(actual_grads[0][ignored]) == 0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

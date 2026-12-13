@@ -7,12 +7,20 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from ..._internal.execution import _AutogradContext
-from ..._internal.linear import chunked_head_backward, validate_head_loss_inputs
+from ..._internal.linear import check_adapter_parameters, chunked_head_backward, validate_head_loss_inputs
 from ..linear import pretrain_head_linear_bf16
 
 # A multiple of the 1024-column reduction tile keeps vocabulary statistics
 # independent of the projection working set.
 _VOCAB_TILE = 16384
+
+
+def _valid_indices(flat_targets):
+    # Captured graphs need static shapes and may replay with a different mask.
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    valid = flat_targets != -100
+    return None if bool(valid.all()) else valid.nonzero(as_tuple=False).squeeze(-1)
 
 
 def _vocab_logits(x, weight, a, b, scale, use_nora):
@@ -32,7 +40,14 @@ class _HeadCE(torch.autograd.Function):
         from .tilelang import finish_stats, partial_stats
 
         rows, flat_targets = hidden.view(-1, hidden.shape[-1]), targets.view(-1)
-        loss, logsum, maximum = (hidden.new_empty(rows.shape[0], dtype=torch.float32) for _ in range(3))
+        valid_idx = _valid_indices(flat_targets)
+        allocate = hidden.new_empty if valid_idx is None else hidden.new_zeros
+        loss, logsum, maximum = (allocate(rows.shape[0], dtype=torch.float32) for _ in range(3))
+        if valid_idx is not None:
+            if valid_idx.numel() == 0:
+                check_adapter_parameters(a, b, scale, weight, hidden.device)
+            rows = rows.index_select(0, valid_idx)
+            flat_targets = flat_targets.index_select(0, valid_idx)
         for start in range(0, rows.shape[0], chunk_rows):
             band = slice(start, start + chunk_rows)
             target = flat_targets[band]
@@ -41,9 +56,14 @@ class _HeadCE(torch.autograd.Function):
                 for offset, logits in _vocab_logits(rows[band], weight, a, b, scale, use_nora)
             ]
             high, denominator, selected = (torch.cat(parts, dim=1) for parts in zip(*partials, strict=True))
-            loss[band], logsum[band], maximum[band] = finish_stats(weight.shape[0])(
+            stats = finish_stats(weight.shape[0])(
                 selected, target, high, denominator,
             )
+            if valid_idx is None:
+                loss[band], logsum[band], maximum[band] = stats
+            else:
+                for output, values in zip((loss, logsum, maximum), stats, strict=True):
+                    output.index_copy_(0, valid_idx[band], values)
         ctx.save_for_backward(hidden, weight, targets, a, b, logsum, maximum)
         ctx.options = (scale, use_nora, backward_chunk_rows)
         return loss.view_as(targets)
@@ -56,6 +76,19 @@ class _HeadCE(torch.autograd.Function):
         hidden, weight, targets, a, b, logsum, maximum = ctx.saved_tensors
         scale, use_nora, chunk_rows = ctx.options
         flat_targets, flat_grad = targets.view(-1), grad_loss.reshape(-1)
+        valid_idx = _valid_indices(flat_targets)
+        active_hidden = hidden
+        if valid_idx is not None:
+            if valid_idx.numel() == 0:
+                grads = (
+                    torch.zeros_like(value) if needed else None
+                    for value, needed in zip((hidden, weight, targets, a, b), ctx.needs_input_grad[:5], strict=True)
+                )
+                return (*grads, None, None, None, None)
+            active_hidden = hidden.view(-1, hidden.shape[-1]).index_select(0, valid_idx)
+            flat_targets, flat_grad, logsum, maximum = (
+                tensor.index_select(0, valid_idx) for tensor in (flat_targets, flat_grad, logsum, maximum)
+            )
 
         def compute_dy(x, start, stop, a_compute, b_compute):
             # Keep the VJP over the full vocabulary in its original reduction order.
@@ -69,10 +102,13 @@ class _HeadCE(torch.autograd.Function):
                 del logits
             return dy
 
-        grads = chunked_head_backward(
-            hidden, weight, a, b, scale, use_nora, chunk_rows, ctx.needs_input_grad, compute_dy,
+        dx, *grads = chunked_head_backward(
+            active_hidden, weight, a, b, scale, use_nora, chunk_rows, ctx.needs_input_grad, compute_dy,
+            valid_idx=valid_idx, total_rows=targets.numel(),
         )
-        return (*grads, None, None, None, None)
+        if dx is not None and valid_idx is not None:
+            dx = torch.zeros_like(hidden).flatten(0, 1).index_copy_(0, valid_idx, dx).view_as(hidden)
+        return (dx, *grads, None, None, None, None)
 
 
 @torch.library.custom_op("flashrwkv2::head_ce_forward", mutates_args=())

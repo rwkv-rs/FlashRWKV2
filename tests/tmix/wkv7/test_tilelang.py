@@ -7,7 +7,10 @@ import math
 
 import pytest
 import torch
+from torch.utils.checkpoint import checkpoint
 
+from flashrwkv2 import tmix_wkv7_checkpoint_interval, tmix_wkv7_suppress_boundary_save
+from flashrwkv2.tmix.wkv7 import tilelang as wkv7
 from flashrwkv2.tmix.wkv7.tilelang import _infer_recurrent, tmix_wkv7_recurrent
 
 _LEGACY_DECAY_SCALE = math.exp(-0.5)
@@ -111,9 +114,9 @@ def test_optional_fp16_tuning_preserves_inference_outputs(dim, has_bias):
     assert torch.equal(initial.view(torch.int16), original.view(torch.int16))
 
 
-def _case(dim, lengths, *, requires_grad=False, logits=-2.0):
+def _case(dim, lengths, *, requires_grad=False, logits=-2.0, heads=2):
     generator = torch.Generator(device="cuda").manual_seed(1729 + dim)
-    n, heads = sum(lengths), 2
+    n = sum(lengths)
 
     def rand(*shape):
         return torch.randn(*shape, device="cuda", generator=generator)
@@ -493,6 +496,99 @@ def test_recurrent_direct_vjp_matches_checkpoint_replay(lengths, logits, decay_s
     expected_grads = torch.autograd.grad(reference, inputs, (dy, ds))
     for actual, expected in zip(actual_grads, expected_grads, strict=True):
         assert_relative_rmse(actual, expected)
+
+
+def _assert_recurrent_parity(actual, expected, inputs):
+    upstream = tuple(torch.randn_like(t) for t in expected)
+    expected_grads = torch.autograd.grad(expected, inputs, upstream)
+    actual_grads = torch.autograd.grad(actual, inputs, upstream)
+    torch.testing.assert_close((actual, actual_grads), (expected, expected_grads), atol=0, rtol=0)
+
+
+def test_recurrent_checkpoint_suppresses_only_initial_boundaries(monkeypatch):
+    values, state, cu, bias = _case(64, (17, 0, 4097), requires_grad=True)
+    expected = tmix_wkv7_recurrent(*values, state, cu, decay_bias=bias, scale=0.75)
+    forward = wkv7._forward
+    slots = []
+
+    def record_slots(*args, **kwargs):
+        result = forward(*args, **kwargs)
+        slots.append(result[2].shape[0])
+        return result
+
+    monkeypatch.setattr(wkv7, "_forward", record_slots)
+    actual = checkpoint(
+        tmix_wkv7_recurrent, *values, state, cu, decay_bias=bias, scale=0.75, use_reentrant=False,
+        context_fn=lambda: (tmix_wkv7_suppress_boundary_save(), tmix_wkv7_suppress_boundary_save(False)),
+    )
+    assert slots == [0]
+    _assert_recurrent_parity(actual, expected, (*values, state, bias))
+    assert slots == [0, values[0].shape[0] // 16 + state.shape[0]]
+
+    with tmix_wkv7_suppress_boundary_save():
+        output, _ = tmix_wkv7_recurrent(*values, state, cu, decay_bias=bias)
+    with pytest.raises(RuntimeError, match="requires saved boundaries"):
+        output.sum().backward()
+
+
+@pytest.mark.parametrize("interval", [32, 64, 128])
+@pytest.mark.parametrize("lengths", [(4208,), (0, 17, 4131, 60)])
+def test_recurrent_sparse_boundaries_match_dense(interval, lengths):
+    values, state, cu, bias = _case(64, lengths, requires_grad=True)
+    expected = tmix_wkv7_recurrent(*values, state, cu, decay_bias=bias, decay_scale=0.75)
+    dense = expected[0].grad_fn.saved_tensors[-1]
+    with tmix_wkv7_checkpoint_interval(interval):
+        actual = tmix_wkv7_recurrent(*values, state, cu, decay_bias=bias, decay_scale=0.75)
+    coarse = actual[0].grad_fn.saved_tensors[-1]
+    assert coarse.shape == (sum(lengths) // interval + len(lengths), *state.shape[1:])
+    assert coarse.dtype == dense.dtype == torch.float32
+    if len(lengths) == 1:
+        assert coarse.nbytes * (interval // 16) == dense.nbytes
+    _assert_recurrent_parity(actual, expected, (*values, state, bias))
+
+
+@pytest.mark.memcheck
+@pytest.mark.parametrize("dim", [64, 128, 256])
+def test_expand_boundaries_preserves_fp32_packed_states(dim):
+    lengths = (17, 0, 70, 5)
+    values, state, cu, bias = _case(dim, lengths)
+    bias = bias.bfloat16()
+    status = torch.tensor([0, sum(lengths), len(lengths)], device="cuda", dtype=torch.int32)
+    args = *values, state, cu, bias, status, 0.75, True, 64, 1
+    dense = wkv7._forward(*args)[2]
+    coarse = wkv7._forward(*args, checkpoint_interval=64)[2]
+    expanded = torch.full_like(dense, torch.nan)
+    wkv7._expand_boundaries_kernel(2, dim, True, True, "bfloat16", _LEGACY_DECAY_SCALE, 64)(
+        *values[1:], cu, bias, status, coarse, expanded,
+    )
+    # Padding between packed sequences has no corresponding state.
+    start = 0
+    for seq, length in enumerate(lengths):
+        base = start // 16 + seq
+        valid = slice(base, base + (length + 15) // 16)
+        assert torch.equal(expanded[valid], dense[valid])
+        start += length
+
+
+def test_recurrent_segmented_matches_unsegmented_four_sequences(monkeypatch):
+    # Include a real seam inside a sequence with an unaligned packed start.
+    values, state, cu, bias = _case(64, (0, 137, 6001, 2054), heads=64, requires_grad=True)
+    inputs = (*values, state, bias)
+    upstream = torch.randn_like(values[0]), torch.randn_like(state)
+    output = tmix_wkv7_recurrent(*values, state, cu, decay_bias=bias, scale=0.75)
+    direct = wkv7._direct_vjp
+    sm_count = torch.cuda.get_device_properties(state.device).multi_processor_count
+    actual = torch.autograd.grad(output, inputs, upstream, retain_graph=True)
+    selections = []
+
+    def opposite_mode(*args):
+        selections.append(args[-1])
+        return direct(*args[:-1], not args[-1])
+
+    monkeypatch.setattr(wkv7, "_direct_vjp", opposite_mode)
+    reference = torch.autograd.grad(output, inputs, upstream)
+    assert selections == [max(128, sm_count * 4) > 4 * 64]
+    torch.testing.assert_close(actual, reference, atol=0, rtol=0)
 
 
 def test_recurrent_backward_replays_state_before_large_updates():

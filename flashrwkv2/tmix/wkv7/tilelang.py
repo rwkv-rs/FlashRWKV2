@@ -10,12 +10,14 @@ and update order independent of sequence packing and value tiling. D64 FP16
 serving with 40 or 64 heads reduces four contiguous groups of 16 keys.
 The backward differentiates the real-valued recurrence, treating the BF16
 output cast as an identity, as in ordinary mixed-precision training.
-It saves FP32 boundaries every 16 tokens. For longer head-size-64 inputs,
+It replays 16-token windows from FP32 boundaries. For longer head-size-64 inputs,
 checkpoint replay saves a vector per token and the reverse pass replays short
 FP32 state windows with one writer per gradient. Other inputs use bounded shared-memory replay.
 """
 
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import cache
 
 import tilelang
@@ -30,6 +32,8 @@ from ..._internal.execution import (
 from . import _DEFAULT_DECAY_SCALE
 
 _CHECKPOINT = 16
+_SUPPRESS_BOUNDARY_SAVE = ContextVar("tmix_wkv7_suppress_boundary_save", default=False)
+_PERSISTENT_CHECKPOINT_INTERVAL = ContextVar("tmix_wkv7_checkpoint_interval", default=_CHECKPOINT)
 _BACKWARD_SEGMENT = 4096
 _LOG2E = 1.4426950408889634
 _PASSES = {tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False}
@@ -39,6 +43,28 @@ _COMPILE_FLAGS = ["--fmad=false"]
 _TOK_R, _TOK_DECAY, _TOK_K, _TOK_V, _TOK_A, _TOK_B = 0, 1, 2, 3, 4, 5
 _LOG_DECAY, _LOG_K, _LOG_V, _LOG_B, _LOG_SA = 0, 1, 2, 3, 4
 _DELTALOG_STANDARD_FIELDS, _DELTALOG_COMPACT_FIELDS = 5, 6
+
+
+@contextmanager
+def tmix_wkv7_suppress_boundary_save(enabled: bool = True):
+    """Skip boundary writes on a checkpointed forward. Enable writes during recomputation."""
+    token = _SUPPRESS_BOUNDARY_SAVE.set(enabled)
+    try:
+        yield
+    finally:
+        _SUPPRESS_BOUNDARY_SAVE.reset(token)
+
+
+@contextmanager
+def tmix_wkv7_checkpoint_interval(interval: int):
+    """Store FP32 training boundaries every 16, 32, 64 or 128 tokens."""
+    if type(interval) is not int or interval not in (16, 32, 64, 128):
+        raise ValueError("checkpoint interval must be 16, 32, 64 or 128")
+    token = _PERSISTENT_CHECKPOINT_INTERVAL.set(interval)
+    try:
+        yield
+    finally:
+        _PERSISTENT_CHECKPOINT_INTERVAL.reset(token)
 
 
 def _decay_exponent(logits, decay_scale):
@@ -757,6 +783,79 @@ def _backward_logit(w, bias, token, head, lane, has_bias, logit):
 
 
 @tilelang.jit(pass_configs=_PASSES, compile_flags=_COMPILE_FLAGS)
+def _expand_boundaries_kernel(heads, dim, has_bias, has_status, bias_dtype, decay_scale, interval):
+    """Replay each coarse slot independently, stopping at its last required boundary."""
+    n, batch = T.dynamic("n, batch")
+    slots = n // interval + batch
+    columns, groups = 64, dim // 64
+
+    @T.prim_func
+    def kernel(
+        W: T.Tensor((n, heads, dim), "bfloat16"),
+        K: T.Tensor((n, heads, dim), "bfloat16"),
+        V: T.Tensor((n, heads, dim), "bfloat16"),
+        A: T.Tensor((n, heads, dim), "bfloat16"),
+        B: T.Tensor((n, heads, dim), "bfloat16"),
+        CU: T.Tensor((batch + 1,), "int32"),
+        Bias: T.Tensor((heads if has_bias else 0, dim), bias_dtype),
+        Status: T.Tensor((3 if has_status else 0,), "int32"),
+        Coarse: T.Tensor((slots, heads, dim, dim), "float32"),
+        Dense: T.Tensor((n // _CHECKPOINT + batch, heads, dim, dim), "float32"),
+    ):
+        with T.Kernel(slots, heads, dim // columns, threads=dim) as (slot, h, tile):
+            lane = T.get_thread_binding()
+            logit = T.alloc_local((1,), "float32")
+            state = T.alloc_fragment((dim, columns), "float32")
+            partial = T.alloc_fragment((groups, columns), "float32")
+            dot = T.alloc_fragment((columns,), "float32")
+            wv = T.alloc_shared((dim,), "float32")
+            kv = T.alloc_shared((dim,), "float32")
+            av = T.alloc_shared((dim,), "float32")
+            bv = T.alloc_shared((dim,), "float32")
+            vv = T.alloc_fragment((columns,), "float32")
+            layout = T.Fragment(
+                (dim, columns),
+                forward_thread_fn=lambda key, value: (key % groups) * columns + value,
+                forward_index_fn=lambda key, value: key // groups,
+            )
+            partial_layout = T.Fragment(
+                (groups, columns),
+                forward_thread_fn=lambda group, value: group * columns + value,
+                forward_index_fn=lambda group, value: 0,
+            )
+            T.annotate_layout({state: layout, partial: partial_layout})
+            seq = T.alloc_local((1,), "int32")
+            active = T.if_then_else(Status[0] == 0, Status[2], 0) if has_status else batch
+            if active > 0:
+                _backward_sequence(CU, active, slot, interval, seq)
+                start = CU[seq[0]]
+                chunk = slot - start // interval - seq[0]
+                begin = start + chunk * interval
+                end = T.min(CU[seq[0] + 1], begin + interval)
+                if begin < end:
+                    base = start // _CHECKPOINT + seq[0] + chunk * (interval // _CHECKPOINT)
+                    for key, value in T.Parallel(dim, columns):
+                        state[key, value] = Coarse[slot, h, key, tile * columns + value]
+                    for window in T.serial(T.ceildiv(end - begin, _CHECKPOINT)):
+                        if window > 0:
+                            for step in T.serial(_CHECKPOINT):
+                                t = begin + (window - 1) * _CHECKPOINT + step
+                                _backward_logit(W, Bias, t, h, lane, has_bias, logit)
+                                wv[lane] = T.exp2(_decay_exponent(logit[0], decay_scale))
+                                kv[lane] = T.cast(K[t, h, lane], "float32")
+                                av[lane] = T.cast(A[t, h, lane], "float32")
+                                bv[lane] = T.cast(B[t, h, lane], "float32")
+                                for value in T.Parallel(columns):
+                                    vv[value] = T.cast(V[t, h, tile * columns + value], "float32")
+                                _dot_keys(state, av, partial, dot)
+                                _update_state(state, wv, kv, vv, bv, dot)
+                        for key, value in T.Parallel(dim, columns):
+                            Dense[base + window, h, key, tile * columns + value] = state[key, value]
+
+    return kernel
+
+
+@tilelang.jit(pass_configs=_PASSES, compile_flags=_COMPILE_FLAGS)
 def _prepare_sa_kernel(heads, has_bias, bias_dtype, decay_scale):
     n, batch = T.dynamic("n, batch")
     slots = n // _CHECKPOINT + batch
@@ -1279,13 +1378,14 @@ def _forward(
     block_values,
     prefetch_tokens,
     decay_scale=_DEFAULT_DECAY_SCALE,
+    checkpoint_interval: int = _CHECKPOINT,
 ):
     n, heads, dim = r.shape
     batch = initial_state.shape[0]
     output = torch.empty_like(v)
     final_state = torch.empty_like(initial_state)
     boundary = torch.empty(
-        (n // _CHECKPOINT + batch if save else 0, heads, dim, dim),
+        (n // checkpoint_interval + batch if save else 0, heads, dim, dim),
         dtype=initial_state.dtype,
         device=r.device,
     )
@@ -1301,6 +1401,7 @@ def _forward(
         "bfloat16" if bias.dtype == torch.bfloat16 else "float32",
         prefetch_tokens,
         str(initial_state.dtype).removeprefix("torch."),
+        checkpoint_interval=checkpoint_interval,
         decay_scale=decay_scale,
     )(
         r,
@@ -1321,21 +1422,33 @@ def _forward(
     return output, final_state, boundary
 
 
+def _save_recurrent(ctx, inputs, boundary, scale, decay_scale, interval):
+    r, w, k, v, a, b, state, cu, bias, status = inputs
+    if boundary.numel() == 0:
+        # Non-reentrant checkpoint checks shape, dtype and device on recompute.
+        # A scalar expanded with zero strides supplies metadata without storing states.
+        boundary = state.new_empty(()).expand(r.shape[0] // interval + state.shape[0], *state.shape[1:])
+    ctx.save_for_backward(r, w, k, v, a, b, cu, bias, status, boundary)
+    ctx.state_shape = state.shape
+    ctx.scale = scale
+    ctx.decay_scale = decay_scale
+    ctx.checkpoint_interval = interval
+    ctx.set_materialize_grads(False)
+
+
 class _Recurrent(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx, r, w, k, v, a, b, state, cu, bias, status, scale, block_values,
         prefetch_tokens, decay_scale,
     ):
+        inputs = r, w, k, v, a, b, state, cu, bias, status
+        save = not _SUPPRESS_BOUNDARY_SAVE.get()
+        interval = _PERSISTENT_CHECKPOINT_INTERVAL.get()
         output, final_state, boundary = _forward(
-            r, w, k, v, a, b, state, cu, bias, status, scale, True, block_values,
-            prefetch_tokens, decay_scale,
+            *inputs, scale, save, block_values, prefetch_tokens, decay_scale, checkpoint_interval=interval,
         )
-        ctx.save_for_backward(r, w, k, v, a, b, cu, bias, status, boundary)
-        ctx.state_shape = state.shape
-        ctx.scale = scale
-        ctx.decay_scale = decay_scale
-        ctx.set_materialize_grads(False)
+        _save_recurrent(ctx, inputs, boundary, scale, decay_scale, interval)
         return output, final_state
 
     @staticmethod
@@ -1346,13 +1459,20 @@ class _Recurrent(torch.autograd.Function):
 
 def _recurrent_vjp(ctx, grad_output, grad_final_state):
     r, w, k, v, a, b, cu, bias, status, boundary = ctx.saved_tensors
+    n, heads, dim = r.shape
+    if n and (not boundary.numel() or boundary.stride(-1) == 0):
+        raise RuntimeError(
+            "WKV7 backward requires saved boundaries. Use tmix_wkv7_suppress_boundary_save(False) "
+            "during checkpoint recomputation."
+        )
     dy = torch.zeros_like(v) if grad_output is None else grad_output.contiguous()
     ds = (
         torch.zeros(ctx.state_shape, dtype=torch.float32, device=r.device)
         if grad_final_state is None
         else grad_final_state.contiguous()
     )
-    n, heads, dim = r.shape
+    if not n:
+        return r.new_empty((6, *r.shape)), ds.clone(), torch.zeros_like(bias) if bias.numel() else None
     batch = ds.shape[0]
     has_bias = bias.numel() != 0
     has_status = status.numel() != 0
@@ -1362,9 +1482,17 @@ def _recurrent_vjp(ctx, grad_output, grad_final_state):
     can_direct = dim == 64 and not has_status
     # The extra replay launch pays off on longer sequences.
     direct = can_direct and n >= max(4096, _CHECKPOINT * batch)
-    segmented = n > _BACKWARD_SEGMENT and batch * heads < 128
+    if ctx.checkpoint_interval > _CHECKPOINT:
+        coarse = boundary
+        boundary = ds.new_empty((n // _CHECKPOINT + batch, heads, dim, dim))
+        _expand_boundaries_kernel(
+            heads, dim, has_bias, has_status, bias_dtype, ctx.decay_scale, ctx.checkpoint_interval,
+        )(w, k, v, a, b, cu, bias, status, coarse, boundary)
     if direct:
+        sm_count = torch.cuda.get_device_properties(r.device).multi_processor_count
+        segmented = n > _BACKWARD_SEGMENT and batch * heads < max(128, sm_count * 4)
         rounded, ds0 = _direct_vjp(r, w, k, v, a, b, cu, bias, boundary, dy, ds, direct_options, segmented)
+        del boundary
         dbias = rounded[1].float().sum(dim=0).to(bias.dtype) if bias.numel() else None
         return rounded, ds0, dbias
     gradients = torch.zeros((6, *r.shape), dtype=torch.float32, device=r.device)
@@ -1385,6 +1513,7 @@ def _recurrent_vjp(ctx, grad_output, grad_final_state):
         gradients,
         ds0,
     )
+    del boundary
     rounded = gradients.to(torch.bfloat16)
     dbias = rounded[1].float().sum(dim=0).to(bias.dtype) if bias.numel() else None
     return rounded, ds0, dbias
@@ -1664,50 +1793,51 @@ def _compiled_recurrent(
     a: torch.Tensor, b: torch.Tensor, state: torch.Tensor, cu: torch.Tensor,
     bias: torch.Tensor, status: torch.Tensor, scale: float,
     block_values: int | None, prefetch_tokens: int | None, save: bool, decay_scale: float,
+    checkpoint_interval: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     block_values, prefetch_tokens = _recurrent_config(
         r, state.shape[0], block_values, prefetch_tokens,
     )
     return _forward(r, w, k, v, a, b, state, cu, bias, status,
-                    scale, save, block_values, prefetch_tokens, decay_scale)
+                    scale, save, block_values, prefetch_tokens, decay_scale, checkpoint_interval)
 
 
 @_compiled_recurrent.register_fake
 def _compiled_recurrent_fake(
     r, w, k, v, a, b, state, cu, bias, status, scale, block_values, prefetch_tokens, save, decay_scale,
+    checkpoint_interval,
 ):
-    boundary = state.new_empty((r.shape[0] // _CHECKPOINT + state.shape[0] if save else 0, *state.shape[1:]))
+    boundary = state.new_empty((r.shape[0] // checkpoint_interval + state.shape[0] if save else 0, *state.shape[1:]))
     return torch.empty_like(v), torch.empty_like(state), boundary
 
 
 def _compiled_recurrent_context(ctx, inputs, output):
-    r, w, k, v, a, b, state, cu, bias, status, scale, _, _, _, decay_scale = inputs
-    ctx.save_for_backward(r, w, k, v, a, b, cu, bias, status, output[2])
-    ctx.state_shape, ctx.scale, ctx.decay_scale = state.shape, scale, decay_scale
-    ctx.set_materialize_grads(False)
+    scale, _, _, _, decay_scale, interval = inputs[10:]
+    _save_recurrent(ctx, inputs[:10], output[2], scale, decay_scale, interval)
     ctx.mark_non_differentiable(output[2])
 
 
 @torch.library.custom_op(
     "flashrwkv2::tmix_wkv7_backward", mutates_args=(),
-    schema="(Tensor? dy, Tensor? ds, Tensor[] saved, SymInt[] state_shape, float scale, float decay_scale) -> (Tensor, Tensor, Tensor?)",
+    schema="(Tensor? dy, Tensor? ds, Tensor[] saved, SymInt[] state_shape, float scale, float decay_scale, int checkpoint_interval) -> (Tensor, Tensor, Tensor?)",
 )
-def _compiled_recurrent_vjp(dy, ds, saved, state_shape, scale, decay_scale):
-    ctx = _AutogradContext(saved_tensors=saved, state_shape=state_shape, scale=scale, decay_scale=decay_scale)
+def _compiled_recurrent_vjp(dy, ds, saved, state_shape, scale, decay_scale, checkpoint_interval):
+    ctx = _AutogradContext(saved_tensors=saved, state_shape=state_shape, scale=scale, decay_scale=decay_scale,
+                           checkpoint_interval=checkpoint_interval)
     return _recurrent_vjp(ctx, dy, ds)
 
 
 @_compiled_recurrent_vjp.register_fake
-def _compiled_recurrent_vjp_fake(dy, ds, saved, state_shape, scale, decay_scale):
+def _compiled_recurrent_vjp_fake(dy, ds, saved, state_shape, scale, decay_scale, checkpoint_interval):
     r, _, _, _, _, _, _, bias, _, _ = saved
     return r.new_empty((6, *r.shape)), r.new_empty(state_shape, dtype=torch.float32), torch.empty_like(bias) if bias.numel() else None
 
 
 def _compiled_recurrent_backward(ctx, dy, ds, unused_boundary):
     gradients, ds0, dbias = _compiled_recurrent_vjp(
-        dy, ds, list(ctx.saved_tensors), list(ctx.state_shape), ctx.scale, ctx.decay_scale,
+        dy, ds, list(ctx.saved_tensors), list(ctx.state_shape), ctx.scale, ctx.decay_scale, ctx.checkpoint_interval,
     )
-    return *gradients.unbind(0), ds0, None, dbias, None, None, None, None, None, None
+    return *gradients.unbind(0), ds0, None, dbias, None, None, None, None, None, None, None
 
 
 _compiled_recurrent.register_autograd(_compiled_recurrent_backward, setup_context=_compiled_recurrent_context)
@@ -1770,7 +1900,8 @@ def tmix_wkv7_recurrent(
             save = save or (torch.is_grad_enabled() and decay_bias.requires_grad)
         return _compiled_recurrent(r, decay_logits, k, v, a, b, initial_state, cu_seqlens,
                                    _bias_tensor(r, decay_bias), status, float(scale), block_values, prefetch_tokens,
-                                   save, decay_scale)[:2]
+                                   save and not _SUPPRESS_BOUNDARY_SAVE.get(), decay_scale,
+                                   _PERSISTENT_CHECKPOINT_INTERVAL.get())[:2]
     block_values, prefetch_tokens = _recurrent_config(
         r, batch, block_values, prefetch_tokens,
     )
@@ -1786,4 +1917,4 @@ def tmix_wkv7_recurrent(
     return _forward(*inputs, float(scale), False, block_values, prefetch_tokens, decay_scale)[:2]
 
 
-__all__ = ["tmix_wkv7_recurrent"]
+__all__ = ["tmix_wkv7_checkpoint_interval", "tmix_wkv7_recurrent", "tmix_wkv7_suppress_boundary_save"]

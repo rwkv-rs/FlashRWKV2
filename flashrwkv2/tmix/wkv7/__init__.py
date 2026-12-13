@@ -494,6 +494,16 @@ def rl_infctx_tmix_wkv7_recurrent_bf16(
 
 from .pretrain import pretrain_tmix_wkv7_recurrent_bf16
 
+
+def __getattr__(name):
+    # Keep TileLang lazy on CPU-only package imports.
+    if name in ("tmix_wkv7_checkpoint_interval", "tmix_wkv7_suppress_boundary_save"):
+        from . import tilelang
+
+        return getattr(tilelang, name)
+    raise AttributeError(name)
+
+
 __all__ = [
     "infer_tmix_wkv7_recurrent_fp16_forward_varlen",
     "infer_tmix_wkv7_recurrent_fp32io16_forward_varlen",
@@ -502,4 +512,6 @@ __all__ = [
     "prepare_tmix_wkv7_recurrent_metadata",
     "pretrain_tmix_wkv7_recurrent_bf16",
     "rl_infctx_tmix_wkv7_recurrent_bf16",
+    "tmix_wkv7_checkpoint_interval",
+    "tmix_wkv7_suppress_boundary_save",
 ]
