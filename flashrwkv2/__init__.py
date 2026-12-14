@@ -73,6 +73,15 @@ from .tmix.wkv_prepare import (
     pretrain_tmix_wkv_prepare_from_kv_bf16,
 )
 
+
+def __getattr__(name):
+    if name in ("tmix_wkv7_checkpoint_interval", "tmix_wkv7_suppress_boundary_save"):
+        from .tmix import wkv7
+
+        return getattr(wkv7, name)
+    raise AttributeError(name)
+
+
 __all__ = [
     "infer_cmix_deepembed_rosa_forward_varlen",
     "infer_cmix_forward_varlen",
@@ -110,6 +119,8 @@ __all__ = [
     "pretrain_tmix_wkv_prepare_from_kv_bf16",
     "rl_infctx_tmix_wkv7_recurrent_bf16",
     "setup_sampling_states",
+    "tmix_wkv7_checkpoint_interval",
+    "tmix_wkv7_suppress_boundary_save",
 ]
 
 __version__ = "0.2.0a8"

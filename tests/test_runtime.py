@@ -35,6 +35,7 @@ PUBLIC_PREFIXES = (
     "prepare_",
     "pretrain_",
     "rl_infctx_",
+    "tmix_wkv7_",
 )
 
 
