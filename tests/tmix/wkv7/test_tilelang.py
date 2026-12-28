@@ -531,6 +531,23 @@ def test_recurrent_checkpoint_suppresses_only_initial_boundaries(monkeypatch):
         output.sum().backward()
 
 
+def test_fullgraph_recurrent_checkpoint_options():
+    values, state, cu, bias = _case(64, (64,), requires_grad=True)
+    compiled = torch.compile(tmix_wkv7_recurrent, backend="eager", fullgraph=True)
+
+    def boundary():
+        output, _ = compiled(*values, state, cu, decay_bias=bias)
+        return output.grad_fn.saved_tensors[-1]
+
+    assert boundary().shape[0] == 5
+    with tmix_wkv7_checkpoint_interval(64):
+        assert boundary().shape[0] == 2
+        with tmix_wkv7_suppress_boundary_save():
+            assert boundary().stride(0) == 0
+        assert boundary().stride(0) > 0
+    assert boundary().shape[0] == 5
+
+
 @pytest.mark.parametrize("interval", [32, 64, 128])
 @pytest.mark.parametrize("lengths", [(4208,), (0, 17, 4131, 60)])
 def test_recurrent_sparse_boundaries_match_dense(interval, lengths):

@@ -17,8 +17,8 @@ FP32 state windows with one writer per gradient. Other inputs use bounded shared
 
 import math
 from contextlib import contextmanager
-from contextvars import ContextVar
 from functools import cache
+from threading import local
 
 import tilelang
 import tilelang.language as T
@@ -32,8 +32,8 @@ from ..._internal.execution import (
 from . import _DEFAULT_DECAY_SCALE
 
 _CHECKPOINT = 16
-_SUPPRESS_BOUNDARY_SAVE = ContextVar("tmix_wkv7_suppress_boundary_save", default=False)
-_PERSISTENT_CHECKPOINT_INTERVAL = ContextVar("tmix_wkv7_checkpoint_interval", default=_CHECKPOINT)
+# Dynamo 2.11 guards thread-local attributes but cannot trace ContextVar.get().
+_CHECKPOINT_OPTIONS = local()
 _BACKWARD_SEGMENT = 4096
 _LOG2E = 1.4426950408889634
 _PASSES = {tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False}
@@ -48,11 +48,12 @@ _DELTALOG_STANDARD_FIELDS, _DELTALOG_COMPACT_FIELDS = 5, 6
 @contextmanager
 def tmix_wkv7_suppress_boundary_save(enabled: bool = True):
     """Skip boundary writes on a checkpointed forward. Enable writes during recomputation."""
-    token = _SUPPRESS_BOUNDARY_SAVE.set(enabled)
+    previous = getattr(_CHECKPOINT_OPTIONS, "suppress", False)
+    _CHECKPOINT_OPTIONS.suppress = enabled
     try:
         yield
     finally:
-        _SUPPRESS_BOUNDARY_SAVE.reset(token)
+        _CHECKPOINT_OPTIONS.suppress = previous
 
 
 @contextmanager
@@ -60,11 +61,12 @@ def tmix_wkv7_checkpoint_interval(interval: int):
     """Store FP32 training boundaries every 16, 32, 64 or 128 tokens."""
     if type(interval) is not int or interval not in (16, 32, 64, 128):
         raise ValueError("checkpoint interval must be 16, 32, 64 or 128")
-    token = _PERSISTENT_CHECKPOINT_INTERVAL.set(interval)
+    previous = getattr(_CHECKPOINT_OPTIONS, "interval", _CHECKPOINT)
+    _CHECKPOINT_OPTIONS.interval = interval
     try:
         yield
     finally:
-        _PERSISTENT_CHECKPOINT_INTERVAL.reset(token)
+        _CHECKPOINT_OPTIONS.interval = previous
 
 
 def _decay_exponent(logits, decay_scale):
@@ -1443,8 +1445,8 @@ class _Recurrent(torch.autograd.Function):
         prefetch_tokens, decay_scale,
     ):
         inputs = r, w, k, v, a, b, state, cu, bias, status
-        save = not _SUPPRESS_BOUNDARY_SAVE.get()
-        interval = _PERSISTENT_CHECKPOINT_INTERVAL.get()
+        save = not getattr(_CHECKPOINT_OPTIONS, "suppress", False)
+        interval = getattr(_CHECKPOINT_OPTIONS, "interval", _CHECKPOINT)
         output, final_state, boundary = _forward(
             *inputs, scale, save, block_values, prefetch_tokens, decay_scale, checkpoint_interval=interval,
         )
@@ -1898,10 +1900,11 @@ def tmix_wkv7_recurrent(
         save = torch.is_grad_enabled() and any(value.requires_grad for value in (r, decay_logits, k, v, a, b, initial_state))
         if decay_bias is not None:
             save = save or (torch.is_grad_enabled() and decay_bias.requires_grad)
+        save = save and not getattr(_CHECKPOINT_OPTIONS, "suppress", False)
+        interval = getattr(_CHECKPOINT_OPTIONS, "interval", _CHECKPOINT)
         return _compiled_recurrent(r, decay_logits, k, v, a, b, initial_state, cu_seqlens,
                                    _bias_tensor(r, decay_bias), status, float(scale), block_values, prefetch_tokens,
-                                   save and not _SUPPRESS_BOUNDARY_SAVE.get(), decay_scale,
-                                   _PERSISTENT_CHECKPOINT_INTERVAL.get())[:2]
+                                   save, decay_scale, interval)[:2]
     block_values, prefetch_tokens = _recurrent_config(
         r, batch, block_values, prefetch_tokens,
     )
