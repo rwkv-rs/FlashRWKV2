@@ -248,10 +248,14 @@ def test_tilelang_nora_independent_vjp_and_zero_column(dtype):
 @cuda
 @pytest.mark.cuda
 @pytest.mark.cuda_graph
-def test_tilelang_linear_cuda_graph():
-    x = torch.randn(3, 96, device="cuda", dtype=torch.bfloat16)
-    weight = torch.randn(127, 96, device="cuda", dtype=torch.bfloat16)
+@pytest.mark.parametrize("rows,channels,outputs,input_major", [(3, 96, 127, False), (320, 8192, 2048, True)])
+def test_tilelang_linear_cuda_graph(rows, channels, outputs, input_major):
+    x = torch.randn(rows, channels, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(outputs, channels, device="cuda", dtype=torch.bfloat16)
+    if input_major:
+        weight = weight.t().contiguous().t()
     expected = linear(x, weight)
+    assert torch.equal(expected, torch.cat([linear(chunk, weight) for chunk in x.split(64)]))
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
