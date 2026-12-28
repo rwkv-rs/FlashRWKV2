@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: Copyright contributors to Rapid-Sampling
 // Adapted from Rapid-Sampling revision 7da725adbb5afc5b92f6c53383c3999f6809860f.
-// Slot lifecycle and additive penalty semantics are owned by FlashRWKV2.
+// Penalty decay follows 578f10eea41763ed3441ee01569026fcbe1f506b with a signed-zero seen marker.
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -154,12 +154,15 @@ __device__ __forceinline__ SamplingControls sampling_row_controls(SamplingContro
 __device__ __forceinline__ void update_sampling_penalties(int V, float* penalties, int selected,
                                                          float presence, float frequency,
                                                          float decay) {
+  const float offset = (1.f - decay) * presence;
   for (int i = threadIdx.x; i < V; i += blockDim.x) {
     float p = penalties[i];
     const bool seen = p != 0.f || signbit(p);
     const bool sampled = i == selected;
-    p = fmaf(p, decay, sampled ? frequency + (seen ? 0.f : presence) : 0.f);
-    penalties[i] = (seen || sampled) && p == 0.f ? -0.f : p;
+    if (!seen && !sampled) continue;
+    p = seen ? fmaf(p, decay, offset) : presence;
+    if (sampled) p += frequency;
+    penalties[i] = p == 0.f ? -0.f : p;
   }
 }
 

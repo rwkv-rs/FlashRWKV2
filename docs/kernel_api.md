@@ -668,7 +668,7 @@ Persistent Philox RNG initialization and fused sampling with additive per-slot p
 | Parameter | Shape | Dtype | Notes |
 | --- | --- | --- | --- |
 | `logits` | `[B, V]` | `float32` | `V` must satisfy `0 < V <= 1_048_576` and `V % 4 == 0`. |
-| `penalties` | `[num_slots, V]` | `float32` | **Mutated in place** for active slots (decayed by `penalty_decay` then incremented on sampled token). |
+| `penalties` | `[num_slots, V]` | `float32` | **Mutated in place** for active slots. Initialize to positive zero. Negative zero marks a seen token. Only the accumulated frequency penalty decays toward zero. |
 | `states` | `[num_slots, ...]` | `int8` | **Mutated in place**; allocated by `setup_sampling_states(seed, num_slots)`. |
 | `slot_indices` | `[B]` | `int32` | Unique in-range slot indices. |
 | `presence_penalty`, `frequency_penalty`, `penalty_decay`, `temperature`, `top_p` | scalar `float` or `[B]` | `float32` | Per-request or broadcast controls. **`frequency_penalty` is an additive increment** (not a multiplicative repetition penalty). |

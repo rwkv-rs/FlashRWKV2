@@ -34,10 +34,13 @@ output with `-inf`.
 Slot validation runs on device.
 Invalid metadata and inactive rows return `-1` before reading logits or
 advancing RNG. Slot mapping selects both RNG and penalty storage. After a draw,
-penalties decay and the selected token receives a frequency increment plus
-a presence increment on its first occurrence. Negative zero preserves the
-seen marker when increments cancel. This additive rule differs from the
-upstream penalty update and is intentionally retained. Zero temperature selects
+the penalty update follows [Rapid-Sampling 578f10e](https://github.com/Triang-jyed-driung/Rapid-Sampling/blob/578f10eea41763ed3441ee01569026fcbe1f506b/sampling.cu).
+For presence `P`, frequency `F`, and decay `d`, the first draw stores `P + F`.
+Every seen token updates to `fmaf(old, d, (1 - d) * P)` before adding `F`
+if selected. FlashRWKV2 stores a zero result as `-0.f` so that `signbit`
+preserves membership. Unseen, unselected tokens retain `+0.f`.
+
+Zero temperature selects
 the largest penalty-adjusted logit, breaking ties by the lowest token index,
 without advancing RNG. Both scalar and live per-request controls use this rule. Other temperatures and top-p keep the existing
 clamping behavior. CUDA Graph replay can change

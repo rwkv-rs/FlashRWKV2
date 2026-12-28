@@ -93,9 +93,10 @@ def test_zero_temperature_is_deterministic_greedy(batch: int, vocab: int) -> Non
         expected = adjusted.argmax(dim=-1).to(torch.int32)
         for row, slot in enumerate(slots.tolist()):
             index = expected[row].item()
-            seen = expected_penalties[slot, index].item() != 0
-            expected_penalties[slot].mul_(0.5)
-            expected_penalties[slot, index] += 0.5 + (0.0 if seen else 0.25)
+            row_penalties = expected_penalties[slot]
+            seen = (row_penalties != 0) | row_penalties.signbit()
+            row_penalties[seen] = 0.25 + (row_penalties[seen] - 0.25) * 0.5
+            row_penalties[index] += 0.5 if seen[index] else 0.75
         graph.replay()
         assert torch.equal(output, expected)
         assert torch.equal(states, initial_rng)
@@ -190,22 +191,30 @@ def test_sampling_penalty_semantics_and_slot_isolation() -> None:
         top_p=torch.ones(2, device="cuda"),
     )
     assert torch.equal(second, first)
-    assert penalties[3, 1].item() == pytest.approx(0.55)
-    assert penalties[1, 5].item() == pytest.approx(0.225)
+    assert penalties[3, 1].item() == pytest.approx(0.65)
+    assert penalties[1, 5].item() == pytest.approx(0.525)
 
 
-def test_presence_marker_survives_cancelled_penalties() -> None:
+@pytest.mark.parametrize("decay", [0.0, 0.5, 1.0])
+def test_presence_marker_survives_cancelled_penalties(decay: float) -> None:
     logits = torch.tensor([[0.0, 8.0, 0.0, 0.0]], device="cuda")
     penalties = torch.zeros_like(logits)
     states = setup_sampling_states(29, 1)
     slots = _slots([0])
-    controls = {"presence_penalty": 0.3, "frequency_penalty": -0.3, "top_k": 1}
+    controls = {
+        "presence_penalty": 0.25,
+        "frequency_penalty": -0.25,
+        "penalty_decay": decay,
+        "top_k": 1,
+    }
     first = infer_sampling_forward_varlen(logits, penalties, states, slots, **controls)
     assert first.item() == 1
     assert penalties[0, 1].item() == 0.0 and torch.signbit(penalties[0, 1]).item()
     second = infer_sampling_forward_varlen(logits, penalties, states, slots, **controls)
     assert second.item() == 1
-    assert penalties[0, 1].item() == pytest.approx(-0.3)
+    assert penalties[0, 1].item() == -0.25 * decay
+    assert penalties[0, 1].signbit().item()
+    assert penalties[0, 0].view(torch.int32).item() == 0
 
 
 def test_rejects_invalid_inputs_before_launch() -> None:
