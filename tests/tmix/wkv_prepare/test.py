@@ -425,7 +425,7 @@ def test_prepare_training_batch_and_raw_decay_bias_are_bitwise_equal(
     from flashrwkv2.tmix.wkv7.tilelang import tmix_wkv7_recurrent
 
     torch.manual_seed(107 + channels + int(later_layer))
-    rows = 27
+    rows = 256 if channels == 4096 and later_layer else 27
     shifted, dense, rank_in, rank_out, vectors, first = _inputs(
         rows, channels, 32, later_layer, grad=True
     )
@@ -450,7 +450,7 @@ def test_prepare_training_batch_and_raw_decay_bias_are_bitwise_equal(
         )
         for a, b in zip(packed, runtime_output, strict=True):
             assert torch.equal(a, b)
-        for row in (0, 13, 26):
+        for row in (0, rows // 2, rows - 1):
             single = infer_tmix_wkv_prepare_forward_varlen(
                 *[x[row : row + 1] for x in shifted],
                 *dense,

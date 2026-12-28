@@ -16,6 +16,8 @@ from ..._internal.execution import (
 from ..._internal.linear import (
     _aligned,
     _forward,
+    _large_dense,
+    _lt_linear,
     _projection_config,
     adapter_linear,
     check_adapter_parameters,
@@ -605,6 +607,17 @@ def _group_call(xs, weights, kinds, biases, raw_mode, config, dynamic_k=False):
 
 
 def _run_groups(xs, weights, kinds, biases, raw_mode=_RAW_NONE, config=None, dynamic_k=False):
+    if (
+        config is None
+        and not dynamic_k
+        and raw_mode != _RAW_ALL_FP32
+        and kinds == (_ACT_IDENTITY,) * 3
+        and biases == (None,) * 3
+        and all(w.shape == (x.shape[1], x.shape[1]) and _large_dense(x, w) for x, w in zip(xs, weights, strict=True))
+        and _group_key(xs, weights, kinds, biases) not in _GROUP_CONFIGS
+    ):
+        # Identity branches save no activation inputs for backward.
+        return tuple(_lt_linear(x, w) for x, w in zip(xs, weights, strict=True)), xs[0].new_empty(0)
     key, args = _group_call(xs, weights, kinds, biases, raw_mode, config, dynamic_k)
     result, raw = _compiled_group(*key)(*args)
     rows = xs[0].shape[0]

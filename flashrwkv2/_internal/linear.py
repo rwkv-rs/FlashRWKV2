@@ -6,9 +6,12 @@ the same increasing-K sequence of BF16 MMA instructions with FP32 accumulators.
 Tuning changes output tiling and copy pipelining, never MMA K tiling or split-K.
 """
 
+import ctypes as ct
 import math
-from functools import cache
+import sys
+from functools import cache, lru_cache
 from numbers import Real
+from weakref import finalize
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -257,6 +260,114 @@ def _fixed_projection_config(x, weight):
     return None
 
 
+def _large_dense(x, weight):
+    return (
+        128 <= x.shape[0] <= 512
+        and min(weight.shape) >= 2048
+        and device_class(x.device)[1:] == (12, 0, 188)
+        and sys.platform == "linux"
+        and torch.version.cuda.startswith("13.")
+        and weight.stride() in ((weight.shape[1], 1), (1, weight.shape[0]))
+        and weight.shape[0] % 64 == weight.shape[1] % 64 == 0
+    )
+
+
+class _LtHeuristicResult(ct.Structure):
+    # cublasLtMatmulHeuristicResult_t in CUDA 13 cublasLt.h.
+    _fields_ = [
+        ("algo", ct.c_uint64 * 8),
+        ("workspaceSize", ct.c_size_t),
+        ("state", ct.c_int),
+        ("wavesCount", ct.c_float),
+        ("reserved", ct.c_int * 4),
+    ]
+
+
+def _lt_check(status):
+    if status:
+        raise RuntimeError(f"cuBLASLt failed with status {status}")
+
+
+def _lt_create(create, destroy, *args):
+    handle = ct.c_void_p()
+    _lt_check(create(ct.byref(handle), *args))
+    finalize(handle, destroy, ct.c_void_p(handle.value))
+    return handle
+
+
+@cache
+def _lt_context(device):
+    lib = ct.CDLL("libcublasLt.so.13")
+    return lib, _lt_create(lib.cublasLtCreate, lib.cublasLtDestroy)
+
+
+@lru_cache(maxsize=256)
+def _lt_plan(device, rows, outputs, channels, input_major):
+    # CUDA 13 cublasLt.h. Keep precision and reduction policy local to this
+    # operation, independent of concurrent PyTorch matmuls and autocast.
+    lib, handle = _lt_context(device)
+    op = _lt_create(
+        lib.cublasLtMatmulDescCreate, lib.cublasLtMatmulDescDestroy, 68, 0
+    )  # CUBLAS_COMPUTE_32F, CUDA_R_32F
+    if not input_major:
+        # CUBLASLT_MATMUL_DESC_TRANSA = CUBLAS_OP_T
+        _lt_check(lib.cublasLtMatmulDescSetAttribute(op, 3, ct.byref(ct.c_int(1)), 4))
+
+    def layout(m, n):
+        return _lt_create(
+            lib.cublasLtMatrixLayoutCreate,
+            lib.cublasLtMatrixLayoutDestroy,
+            14,
+            ct.c_uint64(m),
+            ct.c_uint64(n),
+            ct.c_int64(m),
+        )  # CUDA_R_16BF
+
+    # Column-major Y^T = W X^T. Both weight layouts are zero-copy.
+    a = layout(outputs, channels) if input_major else layout(channels, outputs)
+    b, d = layout(channels, rows), layout(outputs, rows)
+    pref = _lt_create(lib.cublasLtMatmulPreferenceCreate, lib.cublasLtMatmulPreferenceDestroy)
+    # REDUCTION_SCHEME_MASK = NONE (no split-K), zero workspace, and the
+    # minimum A/B/C/D alignment guaranteed by _aligned and the allocator.
+    for attr, value in ((3, 0), (5, 16), (6, 16), (7, 16), (8, 16)):
+        _lt_check(lib.cublasLtMatmulPreferenceSetAttribute(pref, attr, ct.byref(ct.c_uint(value)), 4))
+    result, count = _LtHeuristicResult(), ct.c_int()
+    _lt_check(lib.cublasLtMatmulAlgoGetHeuristic(handle, op, a, b, d, d, pref, 1, ct.byref(result), ct.byref(count)))
+    if not count.value:
+        raise RuntimeError("cuBLASLt found no unsplit BF16 projection")
+    _lt_check(result.state)
+    return lib.cublasLtMatmul, handle, op, a, b, d, result.algo
+
+
+def _lt_linear(x, weight):
+    with torch.cuda.device(x.device):
+        rows, outputs = x.shape[0], weight.shape[0]
+        run, handle, op, a, b, d, algo = _lt_plan(x.device, rows, outputs, x.shape[1], weight.stride(0) == 1)
+        y = x.new_empty((rows, outputs))
+        out = ct.c_void_p(y.data_ptr())
+        _lt_check(
+            run(
+                handle,
+                op,
+                ct.byref(ct.c_float(1)),
+                ct.c_void_p(weight.data_ptr()),
+                a,
+                ct.c_void_p(x.data_ptr()),
+                b,
+                ct.byref(ct.c_float(0)),
+                out,
+                d,
+                out,
+                d,
+                algo,
+                None,
+                ct.c_size_t(0),
+                ct.c_void_p(torch.cuda.current_stream().cuda_stream),
+            )
+        )
+        return y
+
+
 def _forward(x, weight, bias, output_dtype, config=None, *, dynamic_k=False):
     x, weight = _aligned(x), _aligned(weight)
     bias = None if bias is None else _aligned(bias)
@@ -266,6 +377,15 @@ def _forward(x, weight, bias, output_dtype, config=None, *, dynamic_k=False):
     automatic = config is None
     fixed = None
     if automatic:
+        selection_key = _key(x, weight, output_dtype, bias)
+        if (
+            not dynamic_k
+            and bias is None
+            and output_dtype == torch.bfloat16
+            and _large_dense(x, weight)
+            and selection_key not in _TUNED_CONFIGS
+        ):
+            return _lt_linear(x, weight)
         fixed = (
             _projection_config(
                 x.shape[0], None, (weight.shape[0],), x.device, aligned_k=aligned_k
@@ -274,7 +394,6 @@ def _forward(x, weight, bias, output_dtype, config=None, *, dynamic_k=False):
             else _fixed_projection_config(x, weight)
         )
 
-        selection_key = _key(x, weight, output_dtype, bias)
         if dynamic_k:
             selection_key = (
                 *selection_key[:3],

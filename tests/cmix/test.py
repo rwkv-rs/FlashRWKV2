@@ -332,14 +332,18 @@ def test_cmix_nora_training(stateful):
     assert key.grad is None and value.grad is None
 
 
-@pytest.mark.parametrize("channels", (768, 4096))
-def test_cmix_training_packed_and_decode_are_bitwise_equal(channels):
+@pytest.mark.parametrize("channels,features,lengths", (
+    (768, 128, (1, 3, 7, 16)),
+    (4096, 128, (1, 3, 7, 16)),
+    (2048, 8192, (1, 3, 7, 117)),
+))
+def test_cmix_training_packed_and_decode_are_bitwise_equal(channels, features, lengths):
     from flashrwkv2.cmix import _project
     from flashrwkv2.post_norm.tilelang import norm
 
     torch.manual_seed(103)
-    lengths, slot_ids = (1, 3, 7, 16), (4, 2, 0, 3)
-    rows, features = sum(lengths), 128
+    slot_ids = (4, 2, 0, 3)
+    rows = sum(lengths)
     x = _bf16((rows, channels), 0.03)
     res = torch.randn_like(x) * 0.03
     weight = torch.ones_like(x[0])
