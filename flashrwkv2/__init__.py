@@ -123,4 +123,4 @@ __all__ = [
     "tmix_wkv7_suppress_boundary_save",
 ]
 
-__version__ = "0.2.0a9"
+__version__ = "0.2.0a10"
