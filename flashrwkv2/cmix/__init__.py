@@ -237,7 +237,7 @@ def pretrain_cmix_deepembed_rosa_bf16(
     return deepembed_rosa(routed_out, shared_out, *deep, *rosa, residual)
 
 
-def _check_moe_tensor(name, tensor, anchor, shape, dtypes=(torch.bfloat16,)):
+def _check_moe_tensor(name, tensor, anchor, shape, dtypes=(torch.bfloat16,), *, check_alignment=True):
     if (
         not isinstance(tensor, torch.Tensor)
         or tensor.shape != shape
@@ -248,7 +248,7 @@ def _check_moe_tensor(name, tensor, anchor, shape, dtypes=(torch.bfloat16,)):
     ):
         dtype_names = "/".join(str(dtype).removeprefix("torch.") for dtype in dtypes)
         raise ValueError(f"{name} must be contiguous CUDA {dtype_names} with shape {shape} on {anchor.device}")
-    if tensor.dtype == torch.bfloat16 and shape[-1] % 2 == 0 and tensor.data_ptr() % 4:
+    if check_alignment and tensor.dtype == torch.bfloat16 and shape[-1] % 2 == 0 and tensor.data_ptr() % 4:
         raise ValueError(f"{name} must be 4-byte aligned")
 
 
@@ -290,16 +290,18 @@ def infer_cmix_routed_lora_bf16(
     capacity = sorted_slots.numel()
     if capacity < slots:
         raise ValueError("sorted_slots capacity must cover T*top_k slots")
-    _check_moe_tensor("x", x, x, (rows, channels))
+    _check_moe_tensor("x", x, x, (rows, channels), check_alignment=False)
     _check_moe_tensor("base", base, x, (slots, outputs), (torch.float32,))
-    _check_moe_tensor("a", a, x, (experts, rank, channels))
-    _check_moe_tensor("b", b, x, (experts, outputs, rank))
+    _check_moe_tensor("a", a, x, (experts, rank, channels), check_alignment=False)
+    _check_moe_tensor("b", b, x, (experts, outputs, rank), check_alignment=False)
     _check_moe_tensor("sorted_slots", sorted_slots, x, (capacity,), (torch.int32,))
     _check_moe_tensor("block_expert", block_expert, x, ((capacity + block_size - 1) // block_size,), (torch.int32,))
     _check_moe_tensor("num_post_pad", num_post_pad, x, (1,), (torch.int32,))
     if not slots:
         return x.new_empty((0, outputs))
-    return routed_lora(x, base, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, float(scaling), relu_squared)
+    return routed_lora(
+        x, base, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, float(scaling), relu_squared,
+    )
 
 
 def _check_router(x, weight, bias, top_k, routed_scale, normalize, *, training):

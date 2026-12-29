@@ -580,7 +580,7 @@ Adds each routed expert's LoRA update to an NVFP4 or FP8 projection without dequ
 | `block_expert` | int32 `[ceil(capacity / block_size)]` | Expert ID per block of 16, 32, 64 or 128 rows. |
 | `num_post_pad` | int32 `[1]` | Number of sorted rows including expert padding. |
 
-Pass the routing tensors from FlashInfer 0.7.2.post1 `flashinfer.fused_moe.cutile.moe._permute`. For each `m < num_post_pad[0]`, let `s = sorted_slots[m]` and `e = block_expert[m // block_size]`. Each slot in `[0, T * top_k)` occurs once. Larger IDs mark padding.
+All tensors must be contiguous on the same CUDA device. Pass the routing tensors from FlashInfer 0.7.2.post1 `flashinfer.fused_moe.cutile.moe._permute`. For each `m < num_post_pad[0]`, let `s = sorted_slots[m]` and `e = block_expert[m // block_size]`. Each slot in `[0, T * top_k)` occurs once. Larger IDs mark padding.
 
 Both projections use BF16 MMA with FP32 accumulation in reduction order, without split-K. Compute `h = bf16(x[s // top_k] @ a[e].T)`, then `y = bf16(base[s] + fp32(h @ b[e].T) * scaling)` with a floating-point LoRA scale.
 

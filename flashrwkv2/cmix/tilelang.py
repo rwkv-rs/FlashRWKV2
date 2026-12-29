@@ -386,7 +386,8 @@ _ROSA_WEIGHT_COPY_ROWS = 128
 @tilelang.jit(pass_configs=_PASSES)
 def _routed_lora_a(channels, rank, block_size, top_k):
     rows, experts, capacity, blocks = T.dynamic("rows, experts, capacity, blocks")
-    bm, br, bk = min(block_size, 32), min(64, max(16, tilelang.next_power_of_2(rank))), _MMA_K
+    bm, br = min(block_size, 32), min(64, max(16, tilelang.next_power_of_2(rank)))
+    bk = 128 if channels % 128 == 0 else _MMA_K
     tiles = T.ceildiv(rank, br)
     threads = 32 * min(4, (bm // 16) * (br // 16))
 
@@ -415,7 +416,12 @@ def _routed_lora_a(channels, rank, block_size, top_k):
                             slot < rows * top_k and col < channels, X[slot // top_k, col], T.bfloat16(0)
                         )
                     T.copy(A[e, r:r + br, k * bk:(k + 1) * bk], weights)
-                    T.gemm(xs, weights, acc, transpose_B=True)
+                    for group in T.unroll(bk // _MMA_K):
+                        T.gemm(
+                            xs[:, group * _MMA_K:(group + 1) * _MMA_K],
+                            weights[:, group * _MMA_K:(group + 1) * _MMA_K],
+                            acc, transpose_B=True,
+                        )
                 T.copy(acc, H[start, r])
 
     return kernel
@@ -457,7 +463,8 @@ def _routed_lora_b(outputs, rank, block_size, relu_squared):
                         delta = T.ieee_mul(acc[i, j], Scale)
                         y = T.cast(T.ieee_add(Base[slot, col], delta), T.bfloat16)
                         if relu_squared:
-                            positive = T.max(T.cast(y, T.float32), 0.0)
+                            value = T.cast(y, T.float32)
+                            positive = T.if_then_else(value < 0.0, 0.0, value)
                             Y[slot, col] = T.cast(positive * positive, T.bfloat16)
                         else:
                             Y[slot, col] = y
@@ -470,8 +477,8 @@ def routed_lora(x, base, a, b, sorted_slots, block_expert, num_post_pad, block_s
     h = x.new_empty((sorted_slots.numel(), rank))
     out = x.new_empty(base.shape)
     metadata = sorted_slots, block_expert, num_post_pad
-    _routed_lora_a(x.shape[1], rank, block_size, top_k)(x, a, *metadata, h)
-    _routed_lora_b(base.shape[1], rank, block_size, relu_squared)(h, b, base, *metadata, scaling, out)
+    _routed_lora_a(x.shape[1], rank, block_size, top_k)(_aligned(x), _aligned(a), *metadata, h)
+    _routed_lora_b(base.shape[1], rank, block_size, relu_squared)(h, _aligned(b), _aligned(base), *metadata, scaling, out)
     return out
 
 

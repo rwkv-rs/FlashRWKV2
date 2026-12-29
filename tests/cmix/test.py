@@ -914,6 +914,12 @@ def test_infer_cmix_routed_lora_bf16(block_size, top_k, rank):
     a, b = _bf16((experts, rank, k), 0.05), _bf16((experts, n, rank), 0.2)
     slots = rows * top_k
     base = torch.randn(slots, n, device="cuda")
+    if rank == 8:
+        # Contiguous views may start inside a vector load.
+        x = torch.nn.functional.pad(x.flatten(), (1, 0))[1:].view_as(x)
+        a = torch.nn.functional.pad(a.flatten(), (2, 0))[2:].view_as(a)
+        b = torch.nn.functional.pad(b.flatten(), (4, 0))[4:].view_as(b)
+        base[0, 0] = torch.nan
     capacity = slots + experts * (block_size - 1)
     sorted_slots = torch.full((capacity,), slots, device="cuda", dtype=torch.int32)
     block_expert = sorted_slots.new_full(((capacity + block_size - 1) // block_size,), -1)
