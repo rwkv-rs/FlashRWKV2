@@ -273,7 +273,7 @@ def _large_dense(x, weight):
 
 
 class _LtHeuristicResult(ct.Structure):
-    # cublasLtMatmulHeuristicResult_t in CUDA 13 cublasLt.h.
+    # cublasLtMatmulHeuristicResult_t in cublasLt.h.
     _fields_ = [
         ("algo", ct.c_uint64 * 8),
         ("workspaceSize", ct.c_size_t),
@@ -297,14 +297,14 @@ def _lt_create(create, destroy, *args):
 
 @cache
 def _lt_context(device):
-    lib = ct.CDLL("libcublasLt.so.13")
+    lib = ct.CDLL(f"libcublasLt.so.{torch.version.cuda.split('.')[0]}")
     return lib, _lt_create(lib.cublasLtCreate, lib.cublasLtDestroy)
 
 
 @lru_cache(maxsize=256)
-def _lt_plan(device, rows, outputs, channels, input_major):
-    # CUDA 13 cublasLt.h. Keep precision and reduction policy local to this
-    # operation, independent of concurrent PyTorch matmuls and autocast.
+def _lt_plan(device, rows, outputs, channels, input_major, dtype):
+    # Keep precision and reduction policy local to this operation,
+    # independent of concurrent PyTorch matmuls and autocast.
     lib, handle = _lt_context(device)
     op = _lt_create(
         lib.cublasLtMatmulDescCreate, lib.cublasLtMatmulDescDestroy, 68, 0
@@ -317,11 +317,11 @@ def _lt_plan(device, rows, outputs, channels, input_major):
         return _lt_create(
             lib.cublasLtMatrixLayoutCreate,
             lib.cublasLtMatrixLayoutDestroy,
-            14,
+            0 if dtype == torch.float32 else 14,  # CUDA_R_32F or CUDA_R_16BF
             ct.c_uint64(m),
             ct.c_uint64(n),
             ct.c_int64(m),
-        )  # CUDA_R_16BF
+        )
 
     # Column-major Y^T = W X^T. Both weight layouts are zero-copy.
     a = layout(outputs, channels) if input_major else layout(channels, outputs)
@@ -334,15 +334,17 @@ def _lt_plan(device, rows, outputs, channels, input_major):
     result, count = _LtHeuristicResult(), ct.c_int()
     _lt_check(lib.cublasLtMatmulAlgoGetHeuristic(handle, op, a, b, d, d, pref, 1, ct.byref(result), ct.byref(count)))
     if not count.value:
-        raise RuntimeError("cuBLASLt found no unsplit BF16 projection")
+        raise RuntimeError(f"cuBLASLt found no unsplit projection for {dtype}")
     _lt_check(result.state)
     return lib.cublasLtMatmul, handle, op, a, b, d, result.algo
 
 
 def _lt_linear(x, weight):
+    if x.dtype == torch.float32:
+        x, weight = _aligned(x), _aligned(weight)
     with torch.cuda.device(x.device):
         rows, outputs = x.shape[0], weight.shape[0]
-        run, handle, op, a, b, d, algo = _lt_plan(x.device, rows, outputs, x.shape[1], weight.stride(0) == 1)
+        run, handle, op, a, b, d, algo = _lt_plan(x.device, rows, outputs, x.shape[1], weight.stride(0) == 1, x.dtype)
         y = x.new_empty((rows, outputs))
         out = ct.c_void_p(y.data_ptr())
         _lt_check(

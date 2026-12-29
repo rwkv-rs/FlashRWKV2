@@ -31,6 +31,7 @@ from .cmix import (
     pretrain_cmix_bf16,
     pretrain_cmix_deepembed_rosa_bf16,
     pretrain_cmix_rosa_forward,
+    pretrain_cmix_router_bf16,
     pretrain_cmix_tokenshift_bf16,
 )
 from .embedding import infer_embedding_ln0_forward_varlen
@@ -107,6 +108,7 @@ __all__ = [
     "pretrain_cmix_bf16",
     "pretrain_cmix_deepembed_rosa_bf16",
     "pretrain_cmix_rosa_forward",
+    "pretrain_cmix_router_bf16",
     "pretrain_cmix_tokenshift_bf16",
     "pretrain_head_ce_bf16",
     "pretrain_head_l2wrap_ce_bf16",
