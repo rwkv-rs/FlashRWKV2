@@ -38,7 +38,15 @@ def _torch_router(flat, weight, correction, top_k):
     return weights / (weights.sum(-1, keepdim=True) + 1e-20), indices
 
 
-def _check_router_vjp(actual, reference, inputs, upstream):
+def _set_matmul_precision(precision):
+    matmul = torch.backends.cuda.matmul
+    if hasattr(matmul, "fp32_precision"):
+        matmul.fp32_precision = precision
+    else:
+        matmul.allow_tf32 = precision == "tf32"
+
+
+def _check_router_vjp(actual, reference, inputs, expert_grad):
     weights, indices = actual
     ref_weights, ref_indices = reference
     ids, order = indices.sort(dim=1)
@@ -46,15 +54,15 @@ def _check_router_vjp(actual, reference, inputs, upstream):
     torch.testing.assert_close(ids, ref_ids)
     torch.testing.assert_close(weights.gather(1, order), ref_weights.gather(1, ref_order), atol=2e-6, rtol=2e-6)
 
-    # PyTorch's unsorted top-k needs the same adjoint per expert, even during timing.
-    ref_upstream = torch.empty_like(upstream).scatter_(1, ref_order, upstream.gather(1, order))
+    upstream = expert_grad.gather(1, indices)
+    ref_upstream = expert_grad.gather(1, ref_indices)
     dx, dw = torch.autograd.grad(weights, inputs, upstream)
     ref_dx, ref_dw = torch.autograd.grad(ref_weights, inputs, ref_upstream)
     for grad, expected, tolerance in ((dx, ref_dx, 1e-3), (dw, ref_dw, 2e-5)):
         error = torch.linalg.vector_norm(grad.float() - expected.float())
         norm = torch.linalg.vector_norm(expected.float()).clamp_min(1e-8)
         assert error <= tolerance * norm, (error.item(), norm.item())
-    return ref_upstream
+    return upstream, ref_upstream
 
 
 def benchmark_rosa(args):
@@ -135,7 +143,7 @@ def benchmark_rwkv7s(args):
         correction = torch.randn(args.experts, device="cuda").mul_(0.1)
         inputs = (flat, weight)
         metadata = (correction,)
-        upstream = torch.randn(rows, args.top_k, device="cuda")
+        expert_grad = torch.randn(rows, args.experts, device="cuda")
         routed_scale = 1.0
 
         def fused(with_ids=False):
@@ -147,12 +155,29 @@ def benchmark_rwkv7s(args):
             weights = weights * routed_scale
             return (weights, indices) if with_ids else weights
 
-        ref_upstream = _check_router_vjp(fused(with_ids=True), eager(with_ids=True), inputs, upstream)
+        _set_matmul_precision("ieee")
+        try:
+            actual = fused(with_ids=True)
+            upstream, ref_upstream = _check_router_vjp(actual, eager(with_ids=True), inputs, expert_grad)
+        finally:
+            _set_matmul_precision(args.matmul_precision)
+
+        # TF32 can change the selected set. Time the same per-token, per-expert
+        # objective using each implementation's own IDs, outside the IEEE check.
+        different_rows = 0
+        if args.matmul_precision == "tf32":
+            with torch.no_grad():
+                _, timed_ids = eager(with_ids=True)
+            ref_upstream = expert_grad.gather(1, timed_ids)
+            different_rows = (actual[1].sort().values != timed_ids.sort().values).any(dim=1).sum().item()
+        del actual, expert_grad
         name = "pretrain_cmix_router_bf16"
         settings = {
             "experts": args.experts,
             "top_k": args.top_k,
+            "reference_matmul_precision": "ieee",
             "fp32_matmul_precision": args.matmul_precision,
+            "timing_expert_set_mismatch_rows": different_rows,
             "forward": {
                 label: measure_cuda(call, warmup=10, batches=5, launches_per_batch=10, timing_mode=args.timing_mode)
                 for label, call in (("tilelang", fused), ("torch", eager))
@@ -631,11 +656,7 @@ def main():
     if args.operator == "pretrain-router" and args.matmul_precision is None:
         args.matmul_precision = "ieee"
     if args.matmul_precision is not None:
-        matmul = torch.backends.cuda.matmul
-        if hasattr(matmul, "fp32_precision"):
-            matmul.fp32_precision = args.matmul_precision
-        else:
-            matmul.allow_tf32 = args.matmul_precision == "tf32"
+        _set_matmul_precision(args.matmul_precision)
     if args.timing_mode == "graph":
         torch.cuda.set_stream(torch.cuda.Stream())
     if args.operator == "rosa":

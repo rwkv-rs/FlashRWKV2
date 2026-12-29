@@ -843,11 +843,11 @@ def test_cmix_moe_prep_reference_and_packed_decode_parity(channels, experts, top
     assert torch.equal(state[[0, 2]], initial[[0, 2]])
 
     if experts == 224:
-        packed = torch.cat((flat, _bf16((577 - rows, channels))))
+        packed = torch.cat((flat, _bf16((1025 - rows, channels))))
         routed = pretrain_cmix_router_bf16(packed, router, correction, top_k, scaling, normalize)
         assert torch.equal(routed[1][:rows], weights)
         assert torch.equal(routed[2][:rows], indices)
-        for n in (1, 32, 33):
+        for n in (1, 32, 33, 577, 1024):
             result = pretrain_cmix_router_bf16(packed[:n], router, correction, top_k, scaling, normalize)
             for short, long in zip(result, routed, strict=True):
                 assert torch.equal(short, long[:n])
