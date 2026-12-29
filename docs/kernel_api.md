@@ -29,16 +29,20 @@ All root-exported operators can be imported directly from `flashrwkv2` (e.g., `f
   - [Sampling](#setup_sampling_states--infer_sampling_forward_varlen)
 - [Training Operators](#training)
   - [TMix TokenShift](#pretrain_tmix_tokenshift_bf16)
+  - [TMix Projection](#pretrain_tmix_projection_bf16)
   - [TMix WKV Prepare](#pretrain_tmix_wkv_prepare_bf16)
   - [TMix WKV Prepare from K/V](#pretrain_tmix_wkv_prepare_from_kv_bf16)
   - [TMix WKV7 Recurrence](#pretrain_tmix_wkv7_recurrent_bf16)
   - [RL / Infinite-Context WKV7 Recurrence](#rl_infctx_tmix_wkv7_recurrent_bf16)
   - [TMix Readout](#pretrain_tmix_readout_bf16)
   - [CMix (ChannelMix)](#pretrain_cmix_bf16)
+  - [CMix Shared Experts](#pretrain_cmix_shared_experts_bf16)
   - [CMix TokenShift](#pretrain_cmix_tokenshift_bf16)
+  - [CMix expert router](#pretrain_cmix_router_bf16)
   - [CMix ROSA token IDs](#pretrain_cmix_rosa_forward)
   - [CMix DeepEmbed and ROSA](#pretrain_cmix_deepembed_rosa_bf16)
   - [LM Head Linear](#pretrain_head_linear_bf16)
+  - [LM Head Log-Probability Statistics](#pretrain_head_logprob_stats)
   - [Chunked LM Head Cross-Entropy](#pretrain_head_ce_bf16)
   - [L2Wrap Cross-Entropy](#pretrain_l2wrap_ce_bf16)
   - [Chunked LM Head L2Wrap Cross-Entropy](#pretrain_head_l2wrap_ce_bf16)
@@ -692,7 +696,7 @@ Inactive rows and batches with invalid metadata return token ID `-1` and
 
 ## Training
 
-All training operators support autograd, frozen base weights, and `torch.compile(fullgraph=True)`.
+Differentiable training operators support autograd, frozen base weights, and `torch.compile(fullgraph=True)`.
 
 ### `pretrain_tmix_tokenshift_bf16`
 
@@ -716,6 +720,18 @@ Differentiable six-way TokenShift supporting dense (`[B, T, C]`, `cu_seqlens=Non
 
 - **`initial_shift`**: Optional differentiable BF16 `[B, C]` (defaults to zeros).
 - **Returns**: `(r, w, k, v, a, g)` matching `x.shape`; appends `final_shift: bfloat16 [B, C]` when `return_final_state=True`.
+
+---
+
+### `pretrain_tmix_projection_bf16`
+
+```python
+pretrain_tmix_projection_bf16(inputs: torch.Tensor, weight: torch.Tensor) -> torch.Tensor
+```
+
+Projects BF16 `inputs [..., C]` with BF16 `weight [O, C]` and returns BF16 `[..., O]`. The projection preserves all leading dimensions and supports gradients for both operands. Use the same call in training, prefill and decode to preserve each row's FP32 accumulation order across batch sizes.
+
+For separate K/V projections, pass the projected key and value to [TMix WKV Prepare from K/V](#pretrain_tmix_wkv_prepare_from_kv_bf16).
 
 ---
 
@@ -903,6 +919,20 @@ Differentiable ChannelMix on dense (`[B, T, C]`) or packed (`[N, C]` with `cu_se
 
 ---
 
+### `pretrain_cmix_shared_experts_bf16`
+
+```python
+pretrain_cmix_shared_experts_bf16(
+    mixed: torch.Tensor, up_weight: torch.Tensor, down_weight: torch.Tensor,
+) -> torch.Tensor
+```
+
+Pass already shifted BF16 rows `mixed [N, C]` to the shared experts. Training, prefill and decode use the same BF16 weights `up_weight [F, C]` and `down_weight [C, F]`. The operator applies the up projection, ReLU² and the down projection, rounding to BF16 after each step. It returns BF16 `[N, C]` and supports gradients for all three inputs.
+
+For dense [CMix TokenShift](#pretrain_cmix_tokenshift_bf16) output, flatten the batch and time dimensions before this call. The shared experts leave the shift state untouched.
+
+---
+
 ### `pretrain_cmix_tokenshift_bf16`
 
 ```python
@@ -917,6 +947,27 @@ Produces the mixed input to routed and shared experts. The shift computes `bf16(
 - `initial_shift` is optional contiguous CUDA BF16 `[B, C]` and defaults to zero. The result has the shape of `x`. With `return_final_state=True` the operator returns `(mixed, final_shift)`, where `final_shift` contains the last input of each sequence and carries the initial state through empty sequences.
 
 ---
+
+### `pretrain_cmix_router_bf16`
+
+```python
+logits, weights, indices = pretrain_cmix_router_bf16(
+    flat, weight, bias, top_k, routed_scale, normalize,
+)
+```
+
+Pass contiguous CUDA tensors on one device. The mixed rows `flat` are BF16
+`[N, C]`, the router `weight` is FP32 `[E, C]`, and the correction `bias` is
+FP32 `[E]` or `None`. Training, packed prefill and decode use the same FP32
+dot-product order regardless of batch size, autocast or TF32 settings.
+
+The router returns raw FP32 `logits [N, E]`, FP32 `weights [N, top_k]` and
+int64 `indices [N, top_k]`. It selects `1 <= top_k <= E` experts in descending
+order of `sigmoid(logits) + bias`, breaking ties by lower expert ID. With
+`normalize=True`, each selected sigmoid score is divided by the sum of the
+selected scores plus `1e-20`. Both modes then multiply by `routed_scale`.
+Gradients from logits and weights flow to `flat` and `weight`. The correction
+bias participates only in discrete selection.
 
 ### `pretrain_cmix_rosa_forward`
 
@@ -945,7 +996,7 @@ Applies the RWKV-7S ChannelMix epilogue to routed expert output and optionally s
 
 Both ID tensors are CUDA `int32` or `int64` with shape `[B, T]` or `[N]`. DeepEmbed requires IDs in `[0, V)`. Negative ROSA IDs contribute zero and nonnegative IDs must be less than `V_rosa`. Backward accumulates contributions from repeated IDs into the same embedding row.
 
-The epilogue adds shared output, multiplies by the DeepEmbed scale, adds ROSA, then adds the residual. Each projection and each of those arithmetic steps rounds to BF16. DeepEmbed separately rounds the `ss @ s2` projection and the subsequent addition of `s0`. The output is contiguous BF16 matching `routed_out.shape`. With every optional input omitted it returns a differentiable copy. Backward recomputes the base and scale from caller inputs, retaining only the two `[N, R]` DeepEmbed intermediates as extra saved activations.
+Training, packed prefill and decode share the epilogue. It adds shared output, multiplies by the DeepEmbed scale, adds ROSA, then adds the optional residual. Each projection and each of those arithmetic steps rounds to BF16. DeepEmbed separately rounds the `ss @ s2` projection and the subsequent addition of `s0`. The output is contiguous BF16 matching `routed_out.shape`. With every optional input omitted it returns a differentiable copy. Backward recomputes the base and scale from caller inputs, retaining only the two `[N, R]` DeepEmbed intermediates as extra saved activations.
 
 ---
 
@@ -964,6 +1015,28 @@ pretrain_head_linear_bf16(
 ```
 
 Differentiable projection from `x: bfloat16 [..., C]` and `weight: bfloat16 [V, C]` to `float32 [..., V]` logits.
+
+---
+
+### `pretrain_head_logprob_stats`
+
+```python
+pretrain_head_logprob_stats(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
+```
+
+For contiguous CUDA FP32 logits of shape `[N, V]`, returns `(maximum, logsum)` as two contiguous FP32 tensors of shape `[N]` on the same device. Each row's `logsum` is the log of the sum of exponentials **after subtracting the row maximum**. Masked entries set to `-inf` contribute zero.
+
+A fully masked row returns `(-inf, -inf)`. Each row must contain at least one finite logit to compute normalized log-probabilities.
+
+```python
+maximum, logsum = flashrwkv2.pretrain_head_logprob_stats(logits)
+selected = logits.gather(1, targets[:, None]).squeeze(1)
+logprob = (selected - maximum) - logsum
+```
+
+Use this subtraction order to match the negative per-token loss from [chunked head CE](#pretrain_head_ce_bf16) for the same logits and valid targets. Both paths use the same 1024-column reduction tiles, including the final partial tile. The statistics call reads existing logits directly and needs only per-tile intermediate statistics. Chunked CE continues to project the vocabulary in slices of up to 16384 columns.
+
+This forward-only operator supports CUDA Graph capture after warmup. Callers that need gradients through normalization supply the corresponding backward pass.
 
 ---
 
@@ -1039,7 +1112,7 @@ Memory-bounded chunked LM head projection + `train_temp` L2Wrap cross-entropy fo
 
 ### `torch.compile(fullgraph=True)` & Packed `cu_seqlens`
 
-- Training operators use `torch.library.custom_op` to call the same TileLang forward and backward kernels in compiled graphs. Use `emulate_precision_casts` to preserve BF16 rounding in surrounding Inductor operations.
+- Differentiable training operators use `torch.library.custom_op` to call the same TileLang forward and backward kernels in compiled graphs. Use `emulate_precision_casts` to preserve BF16 rounding in surrounding Inductor operations.
 
   ```python
   compiled_model = torch.compile(

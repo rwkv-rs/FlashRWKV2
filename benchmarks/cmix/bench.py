@@ -31,6 +31,40 @@ def _torch_linear(x, weight, a=None, b=None):
     return output
 
 
+def _torch_router(flat, weight, correction, top_k):
+    scores = F.linear(flat.float(), weight).sigmoid()
+    indices = (scores + correction).topk(top_k, dim=-1, sorted=False).indices
+    weights = scores.gather(1, indices)
+    return weights / (weights.sum(-1, keepdim=True) + 1e-20), indices
+
+
+def _set_matmul_precision(precision):
+    matmul = torch.backends.cuda.matmul
+    if hasattr(matmul, "fp32_precision"):
+        matmul.fp32_precision = precision
+    else:
+        matmul.allow_tf32 = precision == "tf32"
+
+
+def _check_router_vjp(actual, reference, inputs, expert_grad):
+    weights, indices = actual
+    ref_weights, ref_indices = reference
+    ids, order = indices.sort(dim=1)
+    ref_ids, ref_order = ref_indices.sort(dim=1)
+    torch.testing.assert_close(ids, ref_ids)
+    torch.testing.assert_close(weights.gather(1, order), ref_weights.gather(1, ref_order), atol=2e-6, rtol=2e-6)
+
+    upstream = expert_grad.gather(1, indices)
+    ref_upstream = expert_grad.gather(1, ref_indices)
+    dx, dw = torch.autograd.grad(weights, inputs, upstream)
+    ref_dx, ref_dw = torch.autograd.grad(ref_weights, inputs, ref_upstream)
+    for grad, expected, tolerance in ((dx, ref_dx, 1e-3), (dw, ref_dw, 2e-5)):
+        error = torch.linalg.vector_norm(grad.float() - expected.float())
+        norm = torch.linalg.vector_norm(expected.float()).clamp_min(1e-8)
+        assert error <= tolerance * norm, (error.item(), norm.item())
+    return upstream, ref_upstream
+
+
 def benchmark_rosa(args):
     from flashrwkv2.cmix import infer_cmix_rosa_forward_varlen, prepare_cmix_rosa_state, pretrain_cmix_rosa_forward
 
@@ -74,6 +108,7 @@ def benchmark_rosa(args):
 def benchmark_rwkv7s(args):
     from flashrwkv2.cmix import (
         pretrain_cmix_deepembed_rosa_bf16,
+        pretrain_cmix_router_bf16,
         pretrain_cmix_tokenshift_bf16,
     )
 
@@ -89,7 +124,7 @@ def benchmark_rwkv7s(args):
         x = random(args.batch, args.seqlen, channels)
         mix, initial = random(channels), random(args.batch, channels)
         inputs = (x, mix, initial)
-        upstream = (torch.randn_like(x), torch.randn_like(initial))
+        upstream = ref_upstream = (torch.randn_like(x), torch.randn_like(initial))
 
         def fused():
             return pretrain_cmix_tokenshift_bf16(
@@ -102,6 +137,52 @@ def benchmark_rwkv7s(args):
             return mixed, x[:, -1].contiguous()
 
         name = "pretrain_cmix_tokenshift_bf16"
+    elif args.operator == "pretrain-router":
+        flat = torch.randn(rows, channels, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        weight = torch.randn(args.experts, channels, device="cuda").mul_(0.02).requires_grad_()
+        correction = torch.randn(args.experts, device="cuda").mul_(0.1)
+        inputs = (flat, weight)
+        metadata = (correction,)
+        expert_grad = torch.randn(rows, args.experts, device="cuda")
+        routed_scale = 1.0
+
+        def fused(with_ids=False):
+            _, weights, indices = pretrain_cmix_router_bf16(flat, weight, correction, args.top_k, routed_scale, True)
+            return (weights, indices) if with_ids else weights
+
+        def eager(with_ids=False):
+            weights, indices = _torch_router(flat, weight, correction, args.top_k)
+            weights = weights * routed_scale
+            return (weights, indices) if with_ids else weights
+
+        _set_matmul_precision("ieee")
+        try:
+            actual = fused(with_ids=True)
+            upstream, ref_upstream = _check_router_vjp(actual, eager(with_ids=True), inputs, expert_grad)
+        finally:
+            _set_matmul_precision(args.matmul_precision)
+
+        # TF32 can change the selected set. Time the same per-token, per-expert
+        # objective using each implementation's own IDs, outside the IEEE check.
+        different_rows = 0
+        if args.matmul_precision == "tf32":
+            with torch.no_grad():
+                _, timed_ids = eager(with_ids=True)
+            ref_upstream = expert_grad.gather(1, timed_ids)
+            different_rows = (actual[1].sort().values != timed_ids.sort().values).any(dim=1).sum().item()
+        del actual, expert_grad
+        name = "pretrain_cmix_router_bf16"
+        settings = {
+            "experts": args.experts,
+            "top_k": args.top_k,
+            "reference_matmul_precision": "ieee",
+            "fp32_matmul_precision": args.matmul_precision,
+            "timing_expert_set_mismatch_rows": different_rows,
+            "forward": {
+                label: measure_cuda(call, warmup=10, batches=5, launches_per_batch=10, timing_mode=args.timing_mode)
+                for label, call in (("tilelang", fused), ("torch", eager))
+            },
+        }
     else:
         rank, rosa_dim, vocab = 16, 128, 65536
         settings = {"deep_embed_dim": rank, "rosa_dim": rosa_dim, "vocab_size": vocab}
@@ -116,7 +197,7 @@ def benchmark_rwkv7s(args):
         rosa_ids[::4] = -1
         metadata = (ids, rosa_ids)
         inputs = (routed, shared, normed, res, s_emb, s1, s2, s0, rosa_emb, rosa_proj)
-        upstream = torch.randn_like(routed)
+        upstream = ref_upstream = torch.randn_like(routed)
 
         def fused():
             return pretrain_cmix_deepembed_rosa_bf16(
@@ -144,7 +225,7 @@ def benchmark_rwkv7s(args):
         "seed": args.seed,
         **settings,
         "tilelang": measure_training_cuda(fused, inputs, upstream, timing_mode=args.timing_mode, metadata=metadata),
-        "torch": measure_training_cuda(eager, inputs, upstream, timing_mode=args.timing_mode, metadata=metadata),
+        "torch": measure_training_cuda(eager, inputs, ref_upstream, timing_mode=args.timing_mode, metadata=metadata),
     }
 
 
@@ -196,10 +277,7 @@ def benchmark_moe_glue(args):
             h = normed.float()
             flat = (h + (previous.float() - h) * mix.float()).bfloat16()
             state.copy_(normed_batch[:, -1])
-            scores = F.linear(flat.float(), router).sigmoid()
-            indices = (scores + correction).topk(args.top_k, dim=-1, sorted=False).indices
-            weights = scores.gather(1, indices)
-            weights = weights / (weights.sum(-1, keepdim=True) + 1e-20)
+            weights, indices = _torch_router(flat, router, correction, args.top_k)
             quantized = scale = None
             if args.quantize_fp8:
                 values = flat.float()
@@ -539,7 +617,8 @@ def main():
         "--operator",
         choices=(
             "infer", "pretrain", "stateful", "torch",
-            "postnorm-tokenshift", "deepembed-rosa", "pretrain-tokenshift", "pretrain-deepembed-rosa", "rosa",
+            "postnorm-tokenshift", "deepembed-rosa", "pretrain-tokenshift", "pretrain-router",
+            "pretrain-deepembed-rosa", "rosa",
         ),
         default="infer",
     )
@@ -569,17 +648,15 @@ def main():
         help="emit JSONL over model widths and decode/prefill batches",
     )
     args = parser.parse_args()
-    rwkv7s = args.operator in ("pretrain-tokenshift", "pretrain-deepembed-rosa")
+    rwkv7s = args.operator in ("pretrain-tokenshift", "pretrain-router", "pretrain-deepembed-rosa")
     if rwkv7s and (
         args.implementation != "tilelang" or args.tune or args.adapter_rank or args.sweep
     ):
         parser.error("the RWKV-7S operators benchmark training against eager PyTorch")
+    if args.operator == "pretrain-router" and args.matmul_precision is None:
+        args.matmul_precision = "ieee"
     if args.matmul_precision is not None:
-        matmul = torch.backends.cuda.matmul
-        if hasattr(matmul, "fp32_precision"):
-            matmul.fp32_precision = args.matmul_precision
-        else:
-            matmul.allow_tf32 = args.matmul_precision == "tf32"
+        _set_matmul_precision(args.matmul_precision)
     if args.timing_mode == "graph":
         torch.cuda.set_stream(torch.cuda.Stream())
     if args.operator == "rosa":

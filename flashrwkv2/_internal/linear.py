@@ -260,11 +260,15 @@ def _fixed_projection_config(x, weight):
     return None
 
 
-def _large_dense(x, weight):
+def _large_dense(x, weight, shared_ffn=False):
+    device = device_class(x.device)[1:]
     return (
-        128 <= x.shape[0] <= 512
+        x.shape[0] <= 512
         and min(weight.shape) >= 2048
-        and device_class(x.device)[1:] == (12, 0, 188)
+        and (
+            (device == (12, 0, 188) and x.shape[0] >= 128)
+            or (shared_ffn and device == (12, 1, 48) and x.shape[0] >= 64 and weight.is_contiguous())
+        )
         and sys.platform == "linux"
         and torch.version.cuda.startswith("13.")
         and weight.stride() in ((weight.shape[1], 1), (1, weight.shape[0]))
@@ -273,7 +277,7 @@ def _large_dense(x, weight):
 
 
 class _LtHeuristicResult(ct.Structure):
-    # cublasLtMatmulHeuristicResult_t in CUDA 13 cublasLt.h.
+    # cublasLtMatmulHeuristicResult_t in cublasLt.h.
     _fields_ = [
         ("algo", ct.c_uint64 * 8),
         ("workspaceSize", ct.c_size_t),
@@ -297,14 +301,14 @@ def _lt_create(create, destroy, *args):
 
 @cache
 def _lt_context(device):
-    lib = ct.CDLL("libcublasLt.so.13")
+    lib = ct.CDLL(f"libcublasLt.so.{torch.version.cuda.split('.')[0]}")
     return lib, _lt_create(lib.cublasLtCreate, lib.cublasLtDestroy)
 
 
 @lru_cache(maxsize=256)
-def _lt_plan(device, rows, outputs, channels, input_major):
-    # CUDA 13 cublasLt.h. Keep precision and reduction policy local to this
-    # operation, independent of concurrent PyTorch matmuls and autocast.
+def _lt_plan(device, rows, outputs, channels, input_major, dtype, transpose_x):
+    # Keep precision and reduction policy local to this operation,
+    # independent of concurrent PyTorch matmuls and autocast.
     lib, handle = _lt_context(device)
     op = _lt_create(
         lib.cublasLtMatmulDescCreate, lib.cublasLtMatmulDescDestroy, 68, 0
@@ -312,20 +316,24 @@ def _lt_plan(device, rows, outputs, channels, input_major):
     if not input_major:
         # CUBLASLT_MATMUL_DESC_TRANSA = CUBLAS_OP_T
         _lt_check(lib.cublasLtMatmulDescSetAttribute(op, 3, ct.byref(ct.c_int(1)), 4))
+    if transpose_x:
+        # CUBLASLT_MATMUL_DESC_TRANSB = CUBLAS_OP_T
+        _lt_check(lib.cublasLtMatmulDescSetAttribute(op, 4, ct.byref(ct.c_int(1)), 4))
 
     def layout(m, n):
         return _lt_create(
             lib.cublasLtMatrixLayoutCreate,
             lib.cublasLtMatrixLayoutDestroy,
-            14,
+            0 if dtype == torch.float32 else 14,  # CUDA_R_32F or CUDA_R_16BF
             ct.c_uint64(m),
             ct.c_uint64(n),
             ct.c_int64(m),
-        )  # CUDA_R_16BF
+        )
 
     # Column-major Y^T = W X^T. Both weight layouts are zero-copy.
     a = layout(outputs, channels) if input_major else layout(channels, outputs)
-    b, d = layout(channels, rows), layout(outputs, rows)
+    b = layout(rows, channels) if transpose_x else layout(channels, rows)
+    d = layout(outputs, rows)
     pref = _lt_create(lib.cublasLtMatmulPreferenceCreate, lib.cublasLtMatmulPreferenceDestroy)
     # REDUCTION_SCHEME_MASK = NONE (no split-K), zero workspace, and the
     # minimum A/B/C/D alignment guaranteed by _aligned and the allocator.
@@ -334,15 +342,19 @@ def _lt_plan(device, rows, outputs, channels, input_major):
     result, count = _LtHeuristicResult(), ct.c_int()
     _lt_check(lib.cublasLtMatmulAlgoGetHeuristic(handle, op, a, b, d, d, pref, 1, ct.byref(result), ct.byref(count)))
     if not count.value:
-        raise RuntimeError("cuBLASLt found no unsplit BF16 projection")
+        raise RuntimeError(f"cuBLASLt found no unsplit projection for {dtype}")
     _lt_check(result.state)
     return lib.cublasLtMatmul, handle, op, a, b, d, result.algo
 
 
 def _lt_linear(x, weight):
+    if x.dtype == torch.float32:
+        x, weight = _aligned(x), _aligned(weight)
     with torch.cuda.device(x.device):
         rows, outputs = x.shape[0], weight.shape[0]
-        run, handle, op, a, b, d, algo = _lt_plan(x.device, rows, outputs, x.shape[1], weight.stride(0) == 1)
+        run, handle, op, a, b, d, algo = _lt_plan(
+            x.device, rows, outputs, x.shape[1], weight.stride(0) == 1, x.dtype, not x.is_contiguous()
+        )
         y = x.new_empty((rows, outputs))
         out = ct.c_void_p(y.data_ptr())
         _lt_check(
@@ -368,7 +380,7 @@ def _lt_linear(x, weight):
         return y
 
 
-def _forward(x, weight, bias, output_dtype, config=None, *, dynamic_k=False):
+def _forward(x, weight, bias, output_dtype, config=None, *, dynamic_k=False, shared_ffn=False):
     x, weight = _aligned(x), _aligned(weight)
     bias = None if bias is None else _aligned(bias)
     info = device_class(x.device)
@@ -382,11 +394,21 @@ def _forward(x, weight, bias, output_dtype, config=None, *, dynamic_k=False):
             not dynamic_k
             and bias is None
             and output_dtype == torch.bfloat16
-            and _large_dense(x, weight)
             and selection_key not in _TUNED_CONFIGS
         ):
-            return _lt_linear(x, weight)
-        fixed = (
+            if (
+                shared_ffn and info[1:] == (12, 0, 188) and 32 < x.shape[0] <= 128
+                and x.is_contiguous() and weight.is_contiguous()
+                and weight.shape in ((2048, 4096), (4096, 2048))
+            ):
+                # Smaller shared-expert tiles increase CTA coverage without splitting K.
+                if weight.shape[0] == 2048:
+                    fixed = (32, 32, 4, 128) if x.shape[0] <= 64 else (32, 64, 4, 64)
+                else:
+                    fixed = (32, 64, 4, 64) if x.shape[0] <= 64 else (64, 64, 3, 64)
+            elif _large_dense(x, weight, shared_ffn):
+                return _lt_linear(x, weight)
+        fixed = fixed or (
             _projection_config(
                 x.shape[0], None, (weight.shape[0],), x.device, aligned_k=aligned_k
             )
@@ -459,10 +481,10 @@ def linear_input_vjp(dy, weight, *, weight_fp32: torch.Tensor | None = None):
 
 class _Linear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, bias, output_dtype):
+    def forward(ctx, x, weight, bias, output_dtype, shared_ffn):
         ctx.save_for_backward(x, weight)
         ctx.bias_dtype = None if bias is None else bias.dtype
-        return _forward(x, weight, bias, output_dtype)
+        return _forward(x, weight, bias, output_dtype, shared_ffn=shared_ffn)
 
     @staticmethod
     @once_differentiable
@@ -480,24 +502,24 @@ class _Linear(torch.autograd.Function):
                 dw = linear_weight_vjp_fp32(dy, x).to(weight.dtype)
         if ctx.needs_input_grad[2]:
             db = dy.float().sum(dim=0).to(ctx.bias_dtype)
-        return dx, dw, db, None
+        return dx, dw, db, None, None
 
 
 @torch.library.custom_op("flashrwkv2::_linear_forward", mutates_args=())
 def _compiled_linear(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None,
-    output_dtype: torch.dtype,
+    output_dtype: torch.dtype, shared_ffn: bool,
 ) -> torch.Tensor:
-    return _forward(x, weight, bias, output_dtype)
+    return _forward(x, weight, bias, output_dtype, shared_ffn=shared_ffn)
 
 
 @_compiled_linear.register_fake
-def _compiled_linear_fake(x, weight, bias, output_dtype):
+def _compiled_linear_fake(x, weight, bias, output_dtype, shared_ffn):
     return x.new_empty((x.shape[0], weight.shape[0]), dtype=output_dtype)
 
 
 def _compiled_linear_context(ctx, inputs, output):
-    x, weight, bias, _ = inputs
+    x, weight, bias, _, _ = inputs
     ctx.save_for_backward(x, weight)
     ctx.bias_dtype = None if bias is None else bias.dtype
 
@@ -524,7 +546,7 @@ def _compiled_linear_vjp_fake(dy, x, weight, bias_dtype, needed):
 
 def _compiled_linear_backward(ctx, dy):
     return (*_compiled_linear_vjp(dy, *ctx.saved_tensors, ctx.bias_dtype,
-                                 list(ctx.needs_input_grad[:3])), None)
+                                 list(ctx.needs_input_grad[:3])), None, None)
 
 
 _compiled_linear.register_autograd(_compiled_linear_backward, setup_context=_compiled_linear_context)
@@ -759,7 +781,7 @@ def linear(x, weight, bias=None, output_dtype=None):
     return _linear(x, weight, bias, output_dtype)
 
 
-def _linear(x, weight, bias=None, output_dtype=None):
+def _linear(x, weight, bias=None, output_dtype=None, *, shared_ffn=False):
     output_dtype = torch.bfloat16 if output_dtype is None else output_dtype
     operation = _compiled_linear if torch.compiler.is_compiling() else _Linear.apply
     result = operation(
@@ -767,6 +789,7 @@ def _linear(x, weight, bias=None, output_dtype=None):
         weight,
         None if bias is None else bias.contiguous(),
         output_dtype,
+        shared_ffn,
     )
     return result.reshape(*x.shape[:-1], weight.shape[0])
 

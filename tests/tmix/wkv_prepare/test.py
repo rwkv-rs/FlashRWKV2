@@ -8,6 +8,7 @@ from utils import assert_relative_rmse
 
 from flashrwkv2.tmix.wkv_prepare import (
     infer_tmix_wkv_prepare_forward_varlen,
+    pretrain_tmix_projection_bf16,
     pretrain_tmix_wkv_prepare_bf16,
     pretrain_tmix_wkv_prepare_from_kv_bf16,
 )
@@ -591,6 +592,34 @@ def test_grouped_vjp_eligibility_preserves_partial_gradients(monkeypatch, mode):
 
 @cuda
 @pytest.mark.cuda
+def test_pretrain_tmix_projection_batch_invariance_and_gradients():
+    torch.manual_seed(1204)
+    inputs = torch.randn(2, 65, 768, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(512, 768, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    actual = pretrain_tmix_projection_bf16(inputs, weight)
+    assert actual.shape == (2, 65, 512) and actual.dtype == torch.bfloat16
+    with torch.no_grad():
+        rows = inputs.flatten(0, 1)
+        parts = [pretrain_tmix_projection_bf16(x, weight) for x in rows.split((1, 16, 113))]
+        assert torch.equal(actual.flatten(0, 1).view(torch.int16), torch.cat(parts).view(torch.int16))
+        assert torch.equal(pretrain_tmix_projection_bf16(rows[0], weight), actual[0, 0])
+
+    expected = _linear_reference(inputs, weight)
+    leaves, dy = (inputs, weight), torch.randn_like(actual)
+    grads = torch.autograd.grad(actual, leaves, dy)
+    ref_grads = torch.autograd.grad(expected, leaves, dy)
+    assert_relative_rmse(actual, expected, 0.002)
+    for grad, ref in zip(grads, ref_grads, strict=True):
+        assert_relative_rmse(grad, ref, 0.002)
+
+    compiled = torch.compile(pretrain_tmix_projection_bf16, fullgraph=True)
+    frozen = compiled(inputs, weight.detach())
+    assert torch.equal(frozen, actual)
+    assert torch.equal(torch.autograd.grad(frozen, inputs, dy)[0], grads[0])
+
+
+@cuda
+@pytest.mark.cuda
 @pytest.mark.parametrize(
     ("shape", "head_size", "later_layer", "partial"),
     (
@@ -601,8 +630,6 @@ def test_grouped_vjp_eligibility_preserves_partial_gradients(monkeypatch, mode):
     ),
 )
 def test_pretrain_wkv_prepare_from_kv_matches_fused_projection(shape, head_size, later_layer, partial):
-    from flashrwkv2._internal.linear import linear
-
     torch.manual_seed(182 + head_size)
     shifted, dense, rank_in, rank_out, vectors, first = _inputs(6, 256, 16, later_layer)
     xr, xw, xk, xv, xa, xg = (x.view(shape) for x in shifted)
@@ -624,7 +651,9 @@ def test_pretrain_wkv_prepare_from_kv_matches_fused_projection(shape, head_size,
         t.requires_grad_()
 
     def decoupled_operands():
-        inputs = (linear(xk, wk), linear(xv, wv), xw, xa, xg, *controls)
+        key = pretrain_tmix_projection_bf16(xk, wk)
+        value = pretrain_tmix_projection_bf16(xv, wv)
+        inputs = (key, value, xw, xa, xg, *controls)
         kwargs = dict(options, x_v=xv if later_layer else None)
         if later_layer:
             def offset_view(tensor):
