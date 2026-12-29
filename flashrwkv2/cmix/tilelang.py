@@ -384,7 +384,7 @@ _ROSA_WEIGHT_COPY_ROWS = 128
 
 
 @tilelang.jit(pass_configs=_PASSES)
-def _routed_lora_a(channels, rank, block_size, top_k):
+def _routed_lora_a(channels, rank, block_size, top_k, sparse_up):
     rows, experts, capacity, blocks = T.dynamic("rows, experts, capacity, blocks")
     bm, br = min(block_size, 32), min(64, max(16, tilelang.next_power_of_2(rank)))
     bk = 128 if channels % 128 == 0 else _MMA_K
@@ -409,7 +409,7 @@ def _routed_lora_a(channels, rank, block_size, top_k):
                 acc = T.alloc_fragment((bm, br), T.float32)
                 T.clear(acc)
                 for k in T.Pipelined(T.ceildiv(channels, bk), num_stages=2):
-                    for i, j in T.Parallel(bm, bk):
+                    for i, j in T.Parallel(bm, bk, annotations={"parallel_prefer_async": sparse_up and bk == 128}):
                         m, col = start + i, k * bk + j
                         slot = T.if_then_else(m < Count[0], Slots[m], rows * top_k)
                         xs[i, j] = T.if_then_else(
@@ -477,7 +477,9 @@ def routed_lora(x, base, a, b, sorted_slots, block_expert, num_post_pad, block_s
     h = x.new_empty((sorted_slots.numel(), rank))
     out = x.new_empty(base.shape)
     metadata = sorted_slots, block_expert, num_post_pad
-    _routed_lora_a(x.shape[1], rank, block_size, top_k)(_aligned(x), _aligned(a), *metadata, h)
+    # Overlap the input gather with MMA when up routes average at most one slot per expert.
+    sparse_up = top_k > 1 and base.shape[0] <= a.shape[0]
+    _routed_lora_a(x.shape[1], rank, block_size, top_k, sparse_up)(_aligned(x), _aligned(a), *metadata, h)
     _routed_lora_b(base.shape[1], rank, block_size, relu_squared)(h, _aligned(b), _aligned(base), *metadata, scaling, out)
     return out
 
