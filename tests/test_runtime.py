@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import sysconfig
 import threading
 from types import SimpleNamespace
 
@@ -148,18 +149,9 @@ def _mock_runtime_build(monkeypatch, tmp_path, *, fail_once: bool = False):
 
     calls = {"build": 0}
     monkeypatch.setattr(compiler, "_RESULT", None)
-    monkeypatch.setattr(compiler, "source_root", lambda: tmp_path / "sources")
     monkeypatch.setattr(compiler, "_capability", lambda torch: (8, 9))
-    monkeypatch.setattr(compiler, "_toolchain", lambda torch: {})
-    monkeypatch.setattr(
-        compiler,
-        "_cache_payload",
-        lambda torch, root, capability, toolchain: {
-            "target": "sm89",
-            "cxx_flags": ["-O3"],
-            "nvcc_flags": ["-gencode=arch=compute_89,code=sm_89"],
-        },
-    )
+    toolchain = {"nvcc_identity": "nvcc", "host_identity": "c++"}
+    monkeypatch.setattr(compiler, "_toolchain", lambda torch: toolchain)
     monkeypatch.setattr(
         tuning,
         "native_cache_root",
@@ -181,17 +173,34 @@ def _mock_runtime_build(monkeypatch, tmp_path, *, fail_once: bool = False):
     return compiler, calls
 
 
-def test_runtime_cache_compiles_then_hits_manifest(monkeypatch, tmp_path) -> None:
+def test_runtime_cache_reuses_manifest_across_virtualenvs(monkeypatch, tmp_path) -> None:
     compiler, calls = _mock_runtime_build(monkeypatch, tmp_path)
     first = compiler.load_extension()
     assert first.status == "compiled"
     assert first.target == "sm89"
     monkeypatch.setattr(compiler, "_RESULT", None)
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "venv"))
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "venv/bin/python"))
     second = compiler.load_extension()
     assert second.status == "cached"
     assert second.cache_key == first.cache_key
     assert second.library == first.library
     assert calls["build"] == 1
+
+
+@pytest.mark.parametrize("field", ["SOABI", "nvcc_identity", "host_identity"])
+def test_runtime_cache_rebuilds_for_abi_or_compiler_change(monkeypatch, tmp_path, field) -> None:
+    import torch
+
+    compiler, calls = _mock_runtime_build(monkeypatch, tmp_path)
+    first = compiler.load_extension()
+    monkeypatch.setattr(compiler, "_RESULT", None)
+    config = sysconfig.get_config_vars() if field == "SOABI" else compiler._toolchain(torch)
+    monkeypatch.setitem(config, field, "changed")
+    second = compiler.load_extension()
+    assert second.status == "compiled"
+    assert second.cache_key != first.cache_key
+    assert calls["build"] == 2
 
 
 def test_runtime_cache_serializes_concurrent_builders(monkeypatch, tmp_path) -> None:

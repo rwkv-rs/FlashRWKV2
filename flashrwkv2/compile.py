@@ -173,9 +173,8 @@ def _cache_payload(torch, root: Path, capability: tuple[int, int], toolchain: di
     return {
         "source_sha256": _source_digest(root),
         "flashrwkv2": __version__,
-        "python_executable": sys.executable,
-        "sys_prefix": sys.prefix,
         "python": sys.version,
+        "python_soabi": sysconfig.get_config_var("SOABI"),
         "torch": torch.__version__,
         "torch_cuda": torch.version.cuda,
         "cxx11_abi": bool(torch._C._GLIBCXX_USE_CXX11_ABI),
