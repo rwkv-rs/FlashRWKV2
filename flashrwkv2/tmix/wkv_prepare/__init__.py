@@ -196,6 +196,15 @@ def infer_tmix_wkv_prepare_wfp8e4m3_afp8e4m3_forward_varlen(
     )
 
 
+def pretrain_tmix_projection_bf16(inputs: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Project BF16 ``[...,C]`` inputs with an ``[O,C]`` weight for training and inference."""
+    from ..._internal.linear import linear
+
+    if inputs.ndim == 1:
+        return linear(inputs.unsqueeze(0), weight).squeeze(0)
+    return linear(inputs, weight)
+
+
 def pretrain_tmix_wkv_prepare_bf16(
     x_r: torch.Tensor, x_w: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor, x_a: torch.Tensor, x_g: torch.Tensor,
     receptance_weight: torch.Tensor, key_weight: torch.Tensor, value_weight: torch.Tensor,
@@ -315,6 +324,7 @@ __all__ = [
     "infer_tmix_wkv_prepare_forward_varlen",
     "infer_tmix_wkv_prepare_wfp8e4m3_abf16_forward_varlen",
     "infer_tmix_wkv_prepare_wfp8e4m3_afp8e4m3_forward_varlen",
+    "pretrain_tmix_projection_bf16",
     "pretrain_tmix_wkv_prepare_bf16",
     "pretrain_tmix_wkv_prepare_from_kv_bf16",
 ]
