@@ -394,11 +394,21 @@ def _forward(x, weight, bias, output_dtype, config=None, *, dynamic_k=False, sha
             not dynamic_k
             and bias is None
             and output_dtype == torch.bfloat16
-            and _large_dense(x, weight, shared_ffn)
             and selection_key not in _TUNED_CONFIGS
         ):
-            return _lt_linear(x, weight)
-        fixed = (
+            if (
+                shared_ffn and info[1:] == (12, 0, 188) and 32 < x.shape[0] <= 128
+                and x.is_contiguous() and weight.is_contiguous()
+                and weight.shape in ((2048, 4096), (4096, 2048))
+            ):
+                # Smaller shared-expert tiles increase CTA coverage without splitting K.
+                if weight.shape[0] == 2048:
+                    fixed = (32, 32, 4, 128) if x.shape[0] <= 64 else (32, 64, 4, 64)
+                else:
+                    fixed = (32, 64, 4, 64) if x.shape[0] <= 64 else (64, 64, 3, 64)
+            elif _large_dense(x, weight, shared_ffn):
+                return _lt_linear(x, weight)
+        fixed = fixed or (
             _projection_config(
                 x.shape[0], None, (weight.shape[0],), x.device, aligned_k=aligned_k
             )
