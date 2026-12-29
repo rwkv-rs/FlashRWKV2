@@ -294,8 +294,15 @@ def _router_vjp(dlogits, dweights, flat, weight, scores, indices, experts, scale
             scores.new_empty((0, experts)) if dlogits is None else _kernel_input(dlogits),
             _kernel_input(dweights), scores, indices, scale,
         )
-    dx = _lt_linear(dlogits.contiguous(), weight.t()).bfloat16() if weight is not None else None
-    dw = _lt_linear(dlogits.t().contiguous(), flat.float().t()) if flat is not None else None
+    dlogits = dlogits.contiguous()
+    dx = _lt_linear(dlogits, weight.t()).bfloat16() if weight is not None else None
+    dw = None
+    if flat is not None:
+        # Narrow products can select a GEMV reduction with a different FP32 order.
+        grad = dlogits.t()
+        if min(experts, flat.shape[1]) <= 16:
+            grad = grad.contiguous()
+        dw = _lt_linear(grad, flat.float().t())
     return dx, dw
 
 

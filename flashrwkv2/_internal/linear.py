@@ -302,7 +302,7 @@ def _lt_context(device):
 
 
 @lru_cache(maxsize=256)
-def _lt_plan(device, rows, outputs, channels, input_major, dtype):
+def _lt_plan(device, rows, outputs, channels, input_major, dtype, transpose_x):
     # Keep precision and reduction policy local to this operation,
     # independent of concurrent PyTorch matmuls and autocast.
     lib, handle = _lt_context(device)
@@ -312,6 +312,9 @@ def _lt_plan(device, rows, outputs, channels, input_major, dtype):
     if not input_major:
         # CUBLASLT_MATMUL_DESC_TRANSA = CUBLAS_OP_T
         _lt_check(lib.cublasLtMatmulDescSetAttribute(op, 3, ct.byref(ct.c_int(1)), 4))
+    if transpose_x:
+        # CUBLASLT_MATMUL_DESC_TRANSB = CUBLAS_OP_T
+        _lt_check(lib.cublasLtMatmulDescSetAttribute(op, 4, ct.byref(ct.c_int(1)), 4))
 
     def layout(m, n):
         return _lt_create(
@@ -325,7 +328,8 @@ def _lt_plan(device, rows, outputs, channels, input_major, dtype):
 
     # Column-major Y^T = W X^T. Both weight layouts are zero-copy.
     a = layout(outputs, channels) if input_major else layout(channels, outputs)
-    b, d = layout(channels, rows), layout(outputs, rows)
+    b = layout(rows, channels) if transpose_x else layout(channels, rows)
+    d = layout(outputs, rows)
     pref = _lt_create(lib.cublasLtMatmulPreferenceCreate, lib.cublasLtMatmulPreferenceDestroy)
     # REDUCTION_SCHEME_MASK = NONE (no split-K), zero workspace, and the
     # minimum A/B/C/D alignment guaranteed by _aligned and the allocator.
@@ -344,7 +348,9 @@ def _lt_linear(x, weight):
         x, weight = _aligned(x), _aligned(weight)
     with torch.cuda.device(x.device):
         rows, outputs = x.shape[0], weight.shape[0]
-        run, handle, op, a, b, d, algo = _lt_plan(x.device, rows, outputs, x.shape[1], weight.stride(0) == 1, x.dtype)
+        run, handle, op, a, b, d, algo = _lt_plan(
+            x.device, rows, outputs, x.shape[1], weight.stride(0) == 1, x.dtype, not x.is_contiguous()
+        )
         y = x.new_empty((rows, outputs))
         out = ct.c_void_p(y.data_ptr())
         _lt_check(
