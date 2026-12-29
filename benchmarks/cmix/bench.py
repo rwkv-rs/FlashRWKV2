@@ -31,6 +31,13 @@ def _torch_linear(x, weight, a=None, b=None):
     return output
 
 
+def _torch_router(flat, weight, correction, top_k):
+    scores = F.linear(flat.float(), weight).sigmoid()
+    indices = (scores + correction).topk(top_k, dim=-1, sorted=False).indices
+    weights = scores.gather(1, indices)
+    return weights / (weights.sum(-1, keepdim=True) + 1e-20), indices
+
+
 def benchmark_rosa(args):
     from flashrwkv2.cmix import infer_cmix_rosa_forward_varlen, prepare_cmix_rosa_state, pretrain_cmix_rosa_forward
 
@@ -74,6 +81,7 @@ def benchmark_rosa(args):
 def benchmark_rwkv7s(args):
     from flashrwkv2.cmix import (
         pretrain_cmix_deepembed_rosa_bf16,
+        pretrain_cmix_router_bf16,
         pretrain_cmix_tokenshift_bf16,
     )
 
@@ -102,6 +110,31 @@ def benchmark_rwkv7s(args):
             return mixed, x[:, -1].contiguous()
 
         name = "pretrain_cmix_tokenshift_bf16"
+    elif args.operator == "pretrain-router":
+        flat = torch.randn(rows, channels, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        weight = torch.randn(args.experts, channels, device="cuda").mul_(0.02).requires_grad_()
+        correction = torch.randn(args.experts, device="cuda").mul_(0.1)
+        inputs = (flat, weight)
+        metadata = (correction,)
+        upstream = torch.randn(rows, args.top_k, device="cuda")
+        routed_scale = 1.0
+
+        def fused():
+            return pretrain_cmix_router_bf16(flat, weight, correction, args.top_k, routed_scale, True)[1]
+
+        def eager():
+            return _torch_router(flat, weight, correction, args.top_k)[0] * routed_scale
+
+        name = "pretrain_cmix_router_bf16"
+        settings = {
+            "experts": args.experts,
+            "top_k": args.top_k,
+            "fp32_matmul_precision": args.matmul_precision,
+            "forward": {
+                label: measure_cuda(call, warmup=10, batches=5, launches_per_batch=10, timing_mode=args.timing_mode)
+                for label, call in (("tilelang", fused), ("torch", eager))
+            },
+        }
     else:
         rank, rosa_dim, vocab = 16, 128, 65536
         settings = {"deep_embed_dim": rank, "rosa_dim": rosa_dim, "vocab_size": vocab}
@@ -196,10 +229,7 @@ def benchmark_moe_glue(args):
             h = normed.float()
             flat = (h + (previous.float() - h) * mix.float()).bfloat16()
             state.copy_(normed_batch[:, -1])
-            scores = F.linear(flat.float(), router).sigmoid()
-            indices = (scores + correction).topk(args.top_k, dim=-1, sorted=False).indices
-            weights = scores.gather(1, indices)
-            weights = weights / (weights.sum(-1, keepdim=True) + 1e-20)
+            weights, indices = _torch_router(flat, router, correction, args.top_k)
             quantized = scale = None
             if args.quantize_fp8:
                 values = flat.float()
@@ -539,7 +569,8 @@ def main():
         "--operator",
         choices=(
             "infer", "pretrain", "stateful", "torch",
-            "postnorm-tokenshift", "deepembed-rosa", "pretrain-tokenshift", "pretrain-deepembed-rosa", "rosa",
+            "postnorm-tokenshift", "deepembed-rosa", "pretrain-tokenshift", "pretrain-router",
+            "pretrain-deepembed-rosa", "rosa",
         ),
         default="infer",
     )
@@ -569,11 +600,13 @@ def main():
         help="emit JSONL over model widths and decode/prefill batches",
     )
     args = parser.parse_args()
-    rwkv7s = args.operator in ("pretrain-tokenshift", "pretrain-deepembed-rosa")
+    rwkv7s = args.operator in ("pretrain-tokenshift", "pretrain-router", "pretrain-deepembed-rosa")
     if rwkv7s and (
         args.implementation != "tilelang" or args.tune or args.adapter_rank or args.sweep
     ):
         parser.error("the RWKV-7S operators benchmark training against eager PyTorch")
+    if args.operator == "pretrain-router" and args.matmul_precision is None:
+        args.matmul_precision = "ieee"
     if args.matmul_precision is not None:
         matmul = torch.backends.cuda.matmul
         if hasattr(matmul, "fp32_precision"):

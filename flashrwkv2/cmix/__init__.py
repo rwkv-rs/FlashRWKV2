@@ -385,7 +385,7 @@ def infer_cmix_postnorm_tokenshift_forward_varlen(
             (flat_fp8, flat_scale), = quantize_rows(flat, status=status if live else None)
         if plan is None:
             scatter_state(shift_state_pool, final, indices, status)
-    _, topk_weights, topk_indices = moe_router(
+    _, topk_weights, topk_indices, _ = moe_router(
         flat, router_weight, e_score_correction_bias, top_k, float(routed_scaling_factor),
         norm_topk_prob, status,
     )

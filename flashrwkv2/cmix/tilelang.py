@@ -104,12 +104,15 @@ def moe_prep_rows(x, res, weight, bias, mix, pool, indices, status, eps, saved, 
     return res_out, normed, flat, fp8 if quantize_fp8 else None, scale if quantize_fp8 else None
 
 
-@tilelang.jit(pass_configs={"tl.enable_fast_math": False}, out_idx=[2])
-def _router_logits(channels: int, experts: int, weight_dtype: str, block_m: int, block_n: int, warps: int = 1, unroll: int = 4):
+@tilelang.jit(pass_configs={"tl.enable_fast_math": False, "tl.disable_warp_specialized": True}, out_idx=[2])
+def _router_logits(channels: int, experts: int, weight_dtype: str, tm: int, tn: int, wm: int, wn: int):
     rows = T.dynamic("rows")
-    # Each warp computes a tile of token/expert pairs. Tile sizes change reuse,
-    # never the 32 independent FP32 FMA chains or the final five additions.
-    lanes = 32
+    # Each warp computes tm x tn dots. Larger tiles reuse inputs in shared
+    # memory, preserving the same 32 FP32 FMA chains and shuffle tree.
+    block_m, block_n = tm * wm, tn * wn
+    tiles_n = T.ceildiv(experts, block_n)
+    staged = wn > 1
+    block_k = 128 if staged else min(1024, max(32, tilelang.next_power_of_2(channels)))
 
     @T.prim_func
     def kernel(
@@ -117,40 +120,53 @@ def _router_logits(channels: int, experts: int, weight_dtype: str, block_m: int,
         Router: T.Tensor((experts, channels), weight_dtype),
         Logits: T.Tensor((rows, experts), T.float32),
     ):
-        with T.Kernel(T.ceildiv(experts, block_n), T.ceildiv(rows, block_m * warps), threads=lanes * warps) as (bn, bx):
-            bm = bx * warps + T.get_thread_binding() // lanes
-            x = T.alloc_local((block_m,), T.float32)
-            w = T.alloc_local((block_n,), T.float32)
-            acc = T.alloc_local((block_m, block_n), T.float32)
-            lane = T.get_thread_binding() % lanes
+        with T.Kernel(T.ceildiv(rows, block_m) * tiles_n, threads=32 * wm * wn) as tile:
+            bm, bn = tile // tiles_n, tile % tiles_n
+            lane = T.get_thread_binding() % 32
+            i, j = T.get_thread_binding() // (32 * wn), T.get_thread_binding() // 32 % wn
+            x = T.alloc_local((tm,), T.float32)
+            w = T.alloc_local((tn,), T.float32)
+            acc = T.alloc_local((tm, tn), T.float32)
+            if staged:
+                xs = T.alloc_shared((block_m, block_k), T.bfloat16)
+                ws = T.alloc_shared((block_n, block_k), weight_dtype)
             T.clear(acc)
-            for tile in T.serial(T.ceildiv(channels, lanes * unroll)):
-                for k in T.unroll(unroll):
-                    c = (tile * unroll + k) * lanes + lane
-                    for m in T.unroll(block_m):
-                        row = bm * block_m + m
-                        x[m] = T.if_then_else(row < rows and c < channels, T.cast(Flat[row, c], T.float32), 0.0)
-                    for n in T.unroll(block_n):
-                        e = bn * block_n + n
-                        w[n] = T.if_then_else(e < experts and c < channels, T.cast(Router[e, c], T.float32), 0.0)
-                    for mn in T.unroll(block_m * block_n):
-                        m, n = mn // block_n, mn % block_n
-                        acc[m, n] = T.ieee_fmaf(x[m], w[n], acc[m, n])
+            for t in T.Pipelined(T.ceildiv(channels, block_k), num_stages=2 if staged else 0):
+                if staged:
+                    T.copy(Flat[bm * block_m, t * block_k], xs)
+                    T.copy(Router[bn * block_n, t * block_k], ws)
+                for k in T.unroll(block_k // 32):
+                    c = k * 32 + lane
+                    for m in T.unroll(tm):
+                        if staged:
+                            x[m] = T.cast(xs[m * wm + i, c], T.float32)
+                        else:
+                            row, col = bm * block_m + m * wm + i, t * block_k + c
+                            x[m] = T.if_then_else(row < rows and col < channels, T.cast(Flat[row, col], T.float32), 0.0)
+                    for n in T.unroll(tn):
+                        if staged:
+                            w[n] = T.cast(ws[n * wn + j, c], T.float32)
+                        else:
+                            e, col = bn * block_n + n * wn + j, t * block_k + c
+                            w[n] = T.if_then_else(e < experts and col < channels, T.cast(Router[e, col], T.float32), 0.0)
+                    for m in T.unroll(tm):
+                        for n in T.unroll(tn):
+                            acc[m, n] = T.ieee_fmaf(x[m], w[n], acc[m, n])
             for step in T.unroll(5):
-                for mn in T.unroll(block_m * block_n):
-                    m, n = mn // block_n, mn % block_n
-                    acc[m, n] += T.shfl_xor(acc[m, n], 16 >> step)
+                for m in T.unroll(tm):
+                    for n in T.unroll(tn):
+                        acc[m, n] += T.shfl_xor(acc[m, n], 16 >> step)
             if lane == 0:
-                for mn in T.unroll(block_m * block_n):
-                    m, n = mn // block_n, mn % block_n
-                    row, e = bm * block_m + m, bn * block_n + n
-                    if row < rows and e < experts:
-                        Logits[row, e] = acc[m, n]
+                for m in T.unroll(tm):
+                    for n in T.unroll(tn):
+                        row, e = bm * block_m + m * wm + i, bn * block_n + n * wn + j
+                        if row < rows and e < experts:
+                            Logits[row, e] = acc[m, n]
 
     return kernel
 
 
-@tilelang.jit(pass_configs={"tl.enable_fast_math": False}, out_idx=[4, 5])
+@tilelang.jit(pass_configs={"tl.enable_fast_math": False}, out_idx=[4, 5, 6])
 def _router_topk(experts: int, top_k: int, has_bias: bool, normalize: bool, use_status: bool):
     rows = T.dynamic("rows")
     block = max(32, tilelang.next_power_of_2(experts))
@@ -163,8 +179,9 @@ def _router_topk(experts: int, top_k: int, has_bias: bool, normalize: bool, use_
         RoutedScale: T.float32,
         TopWeights: T.Tensor((rows, top_k), T.float32),
         TopIndices: T.Tensor((rows, top_k), T.int64),
+        Scores: T.Tensor((0 if use_status else rows, top_k + 1), T.float32),
     ):
-        with T.Kernel(rows, threads=min(128, block)) as row:
+        with T.Kernel(rows, threads=32 if block <= 256 else 128) as row:
             quality = T.alloc_fragment((block,), T.float32)
             remaining = T.alloc_fragment((block,), T.int32)
             candidates = T.alloc_fragment((block,), T.int32)
@@ -199,7 +216,11 @@ def _router_topk(experts: int, top_k: int, has_bias: bool, normalize: bool, use_
                             quality[e] = -T.infinity(T.float32)
                             remaining[e] = 0
                 T.sync_threads()
+                if not use_status and T.get_thread_binding() == 0:
+                    Scores[row, top_k] = denominator + 1e-20
                 for i in T.Parallel(top_k):
+                    if not use_status:
+                        Scores[row, i] = selected[i]
                     if normalize:
                         TopWeights[row, i] = selected[i] / (denominator + 1e-20) * RoutedScale
                     else:
@@ -216,36 +237,65 @@ def moe_router(flat, weight, bias, top_k, routed_scale, normalize, status=None):
     rows, channels = flat.shape
     experts = weight.shape[0]
     dtype = str(weight.dtype).removeprefix("torch.")
-    if rows <= 2:
-        config = (1, 1, 1, 4)
-    elif rows <= 32:
-        config = (8, 4, 1, 4)
+    if rows <= 16:
+        config = (2 if rows <= 2 else 4, 1, 1, 1)
     else:
-        config = (8, 8, 4, 2)
+        config = (8, 8, 2 if rows < 256 else 4, 2)
+        flat, weight = _aligned(flat), _aligned(weight)
     logits = _router_logits(channels, experts, dtype, *config)(flat, weight)
-    weights, indices = _router_topk(experts, top_k, bias is not None, normalize, status is not None)(
+    weights, indices, scores = _router_topk(experts, top_k, bias is not None, normalize, status is not None)(
         logits, logits.new_empty(0) if bias is None else bias,
         flat.new_empty(0, dtype=torch.int32) if status is None else status, routed_scale,
     )
-    return logits, weights, indices
+    return logits, weights, indices, scores
 
 
-def _router_vjp(dlogits, dweights, flat, weight, logits, indices, scale, normalize, need_flat, need_weight):
+@tilelang.jit(pass_configs={"tl.enable_fast_math": False}, out_idx=[5])
+def _router_topk_vjp(experts: int, top_k: int, normalize: bool, has_dlogits: bool):
+    rows = T.dynamic("rows")
+    block = max(32, tilelang.next_power_of_2(top_k))
+
+    @T.prim_func
+    def kernel(
+        DLogits: T.Tensor((rows if has_dlogits else 0, experts), T.float32),
+        DWeights: T.Tensor((rows, top_k), T.float32),
+        Scores: T.Tensor((rows, top_k + 1), T.float32),
+        Indices: T.Tensor((rows, top_k), T.int64),
+        Scale: T.float32,
+        Out: T.Tensor((rows, experts), T.float32),
+    ):
+        with T.Kernel(rows, threads=min(128, block)) as row:
+            for e in T.Parallel(experts):
+                Out[row, e] = DLogits[row, e] if has_dlogits else 0.0
+            if normalize:
+                products = T.alloc_fragment((block,), T.float32)
+                dot = T.alloc_fragment((1,), T.float32)
+                for i in T.Parallel(block):
+                    products[i] = 0.0
+                    if i < top_k:
+                        products[i] = DWeights[row, i] * (Scores[row, i] / Scores[row, top_k])
+                T.reduce_sum(products, dot, dim=0)
+            T.sync_threads()
+            # Selection is discrete and each expert occurs at most once.
+            for i in T.Parallel(top_k):
+                e = Indices[row, i]
+                s = Scores[row, i]
+                ds = DWeights[row, i]
+                if normalize:
+                    ds = (ds - dot[0]) / Scores[row, top_k]
+                Out[row, e] += ds * Scale * s * (1 - s)
+
+    return kernel
+
+
+def _router_vjp(dlogits, dweights, flat, weight, scores, indices, experts, scale, normalize):
     if dweights is not None:
-        # The correction bias only selects experts. Differentiate the original
-        # sigmoid scores at those distinct indices, without repeating the GEMM.
-        scores = logits.gather(1, indices).sigmoid()
-        ds = dweights * scale
-        if normalize:
-            denom = scores.sum(1, keepdim=True) + 1e-20
-            ds = (ds - (ds * (scores / denom)).sum(1, keepdim=True)) / denom
-        selected = ds * scores * (1 - scores)
-        if dlogits is None:
-            dlogits = torch.zeros_like(logits).scatter_(1, indices, selected)
-        else:
-            dlogits = dlogits.scatter(1, indices, dlogits.gather(1, indices) + selected)
-    dx = _lt_linear(dlogits.contiguous(), weight.t()).bfloat16() if need_flat else None
-    dw = _lt_linear(dlogits.t().contiguous(), flat.float().t()) if need_weight else None
+        dlogits = _router_topk_vjp(experts, indices.shape[1], normalize, dlogits is not None)(
+            scores.new_empty((0, experts)) if dlogits is None else _kernel_input(dlogits),
+            _kernel_input(dweights), scores, indices, scale,
+        )
+    dx = _lt_linear(dlogits.contiguous(), weight.t()).bfloat16() if weight is not None else None
+    dw = _lt_linear(dlogits.t().contiguous(), flat.float().t()) if flat is not None else None
     return dx, dw
 
 
@@ -253,7 +303,7 @@ def _router_vjp(dlogits, dweights, flat, weight, logits, indices, scale, normali
 def _compiled_router(
     flat: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, top_k: int,
     routed_scale: float, normalize: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return moe_router(flat, weight, bias, top_k, routed_scale, normalize)
 
 
@@ -264,36 +314,41 @@ def _compiled_router_fake(flat, weight, bias, top_k, routed_scale, normalize):
         flat.new_empty((rows, weight.shape[0]), dtype=torch.float32),
         flat.new_empty((rows, top_k), dtype=torch.float32),
         flat.new_empty((rows, top_k), dtype=torch.int64),
+        flat.new_empty((rows, top_k + 1), dtype=torch.float32),
     )
 
 
 _compiled_router_vjp = torch.library.custom_op(
     "flashrwkv2::cmix_router_backward", _router_vjp, mutates_args=(),
-    schema="(Tensor? dlogits, Tensor? dweights, Tensor flat, Tensor weight, Tensor logits, Tensor indices, "
-           "float scale, bool normalize, bool need_flat, bool need_weight) -> (Tensor?, Tensor?)",
+    schema="(Tensor? dlogits, Tensor? dweights, Tensor? flat, Tensor? weight, Tensor scores, Tensor indices, "
+           "int experts, float scale, bool normalize) -> (Tensor?, Tensor?)",
 )
 
 
 @_compiled_router_vjp.register_fake
-def _compiled_router_vjp_fake(dlogits, dweights, flat, weight, logits, indices, scale, normalize, need_flat, need_weight):
-    return torch.empty_like(flat) if need_flat else None, torch.empty_like(weight) if need_weight else None
+def _compiled_router_vjp_fake(dlogits, dweights, flat, weight, scores, indices, experts, scale, normalize):
+    dx = weight.new_empty((scores.shape[0], weight.shape[1]), dtype=torch.bfloat16) if weight is not None else None
+    dw = flat.new_empty((experts, flat.shape[1]), dtype=torch.float32) if flat is not None else None
+    return dx, dw
 
 
 class _Router(torch.autograd.Function):
     @staticmethod
     def forward(ctx, flat, weight, bias, top_k, routed_scale, normalize):
         forward = _compiled_router if torch.compiler.is_compiling() else moe_router
-        logits, weights, indices = forward(flat, weight, bias, top_k, routed_scale, normalize)
+        logits, weights, indices, scores = forward(flat, weight, bias, top_k, routed_scale, normalize)
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(flat, weight, logits, indices)
-        ctx.scale, ctx.normalize = routed_scale, normalize
+        ctx.save_for_backward(
+            flat if ctx.needs_input_grad[1] else None, weight if ctx.needs_input_grad[0] else None, scores, indices,
+        )
+        ctx.experts, ctx.scale, ctx.normalize = weight.shape[0], routed_scale, normalize
         return logits, weights, indices
 
     @staticmethod
     @once_differentiable
     def backward(ctx, dlogits, dweights, unused_indices):
         vjp = _compiled_router_vjp if torch.compiler.is_compiling() else _router_vjp
-        dx, dw = vjp(dlogits, dweights, *ctx.saved_tensors, ctx.scale, ctx.normalize, *ctx.needs_input_grad[:2])
+        dx, dw = vjp(dlogits, dweights, *ctx.saved_tensors, ctx.experts, ctx.scale, ctx.normalize)
         return dx, dw, None, None, None, None
 
 
@@ -394,7 +449,8 @@ def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, ba
         DY: T.Tensor(row_shape if backward else (0,), T.bfloat16),
         Y: T.Tensor(row_shape, T.bfloat16),
     ):
-        with T.Kernel(T.ceildiv(channels, block_n), T.ceildiv(rows, block_m), threads=128) as (bn, bm):
+        with T.Kernel(T.ceildiv(rows, block_m) * T.ceildiv(channels, block_n), threads=128) as tile:
+            bm, bn = tile // T.ceildiv(channels, block_n), tile % T.ceildiv(channels, block_n)
             if rank:
                 features = T.alloc_shared((block_m, block_k), T.bfloat16)
                 weights = T.alloc_shared((block_k, block_n), T.bfloat16)
