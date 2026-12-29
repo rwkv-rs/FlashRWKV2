@@ -104,20 +104,24 @@ def moe_prep_rows(x, res, weight, bias, mix, pool, indices, status, eps, saved, 
     return res_out, normed, flat, fp8 if quantize_fp8 else None, scale if quantize_fp8 else None
 
 
-@tilelang.jit(pass_configs={"tl.enable_fast_math": False, "tl.disable_warp_specialized": True}, out_idx=[2])
-def _router_logits(channels: int, experts: int, weight_dtype: str, tm: int, tn: int, wm: int, wn: int):
-    rows = T.dynamic("rows")
+@tilelang.jit(pass_configs={"tl.enable_fast_math": False, "tl.disable_warp_specialized": True}, out_idx=[3])
+def _router_logits(channels: int, experts: int, weight_dtype: str, tm: int, tn: int, wm: int, wn: int, use_status: bool):
+    # Only single-token decode uses tm=1. Specializing its row removes the
+    # dynamic row predicate from the unrolled channel loads.
+    rows = 1 if tm == 1 else T.dynamic("rows")
     # Each warp computes tm x tn dots. Larger tiles reuse inputs in shared
     # memory, preserving the same 32 FP32 FMA chains and shuffle tree.
     block_m, block_n = tm * wm, tn * wn
     tiles_n = T.ceildiv(experts, block_n)
     staged = wn > 1
-    block_k = 128 if staged else min(1024, max(32, tilelang.next_power_of_2(channels)))
+    span = 4096 if tm == 1 else 1024
+    block_k = 128 if staged else min(span, max(32, tilelang.next_power_of_2(channels)))
 
     @T.prim_func
     def kernel(
         Flat: T.Tensor((rows, channels), T.bfloat16),
         Router: T.Tensor((experts, channels), weight_dtype),
+        Status: T.Tensor((3 if use_status else 0,), T.int32),
         Logits: T.Tensor((rows, experts), T.float32),
     ):
         with T.Kernel(T.ceildiv(rows, block_m) * tiles_n, threads=32 * wm * wn) as tile:
@@ -130,38 +134,39 @@ def _router_logits(channels: int, experts: int, weight_dtype: str, tm: int, tn: 
             if staged:
                 xs = T.alloc_shared((block_m, block_k), T.bfloat16)
                 ws = T.alloc_shared((block_n, block_k), weight_dtype)
-            T.clear(acc)
-            for t in T.Pipelined(T.ceildiv(channels, block_k), num_stages=2 if staged else 0):
-                if staged:
-                    T.copy(Flat[bm * block_m, t * block_k], xs)
-                    T.copy(Router[bn * block_n, t * block_k], ws)
-                for k in T.unroll(block_k // 32):
-                    c = k * 32 + lane
-                    for m in T.unroll(tm):
-                        if staged:
-                            x[m] = T.cast(xs[m * wm + i, c], T.float32)
-                        else:
-                            row, col = bm * block_m + m * wm + i, t * block_k + c
-                            x[m] = T.if_then_else(row < rows and col < channels, T.cast(Flat[row, col], T.float32), 0.0)
-                    for n in T.unroll(tn):
-                        if staged:
-                            w[n] = T.cast(ws[n * wn + j, c], T.float32)
-                        else:
-                            e, col = bn * block_n + n * wn + j, t * block_k + c
-                            w[n] = T.if_then_else(e < experts and col < channels, T.cast(Router[e, col], T.float32), 0.0)
+            if not use_status or (Status[0] == 0 and bm * block_m < Status[1]):
+                T.clear(acc)
+                for t in T.Pipelined(T.ceildiv(channels, block_k), num_stages=2 if staged else 0):
+                    if staged:
+                        T.copy(Flat[bm * block_m, t * block_k], xs)
+                        T.copy(Router[bn * block_n, t * block_k], ws)
+                    for k in T.unroll(block_k // 32):
+                        c = k * 32 + lane
+                        for m in T.unroll(tm):
+                            if staged:
+                                x[m] = T.cast(xs[m * wm + i, c], T.float32)
+                            else:
+                                row, col = bm * block_m + m * wm + i, t * block_k + c
+                                x[m] = T.if_then_else(row < rows and col < channels, T.cast(Flat[row, col], T.float32), 0.0)
+                        for n in T.unroll(tn):
+                            if staged:
+                                w[n] = T.cast(ws[n * wn + j, c], T.float32)
+                            else:
+                                e, col = bn * block_n + n * wn + j, t * block_k + c
+                                w[n] = T.if_then_else(e < experts and col < channels, T.cast(Router[e, col], T.float32), 0.0)
+                        for m in T.unroll(tm):
+                            for n in T.unroll(tn):
+                                acc[m, n] = T.ieee_fmaf(x[m], w[n], acc[m, n])
+                for step in T.unroll(5):
                     for m in T.unroll(tm):
                         for n in T.unroll(tn):
-                            acc[m, n] = T.ieee_fmaf(x[m], w[n], acc[m, n])
-            for step in T.unroll(5):
-                for m in T.unroll(tm):
-                    for n in T.unroll(tn):
-                        acc[m, n] += T.shfl_xor(acc[m, n], 16 >> step)
-            if lane == 0:
-                for m in T.unroll(tm):
-                    for n in T.unroll(tn):
-                        row, e = bm * block_m + m * wm + i, bn * block_n + n * wn + j
-                        if row < rows and e < experts:
-                            Logits[row, e] = acc[m, n]
+                            acc[m, n] += T.shfl_xor(acc[m, n], 16 >> step)
+                if lane == 0:
+                    for m in T.unroll(tm):
+                        for n in T.unroll(tn):
+                            row, e = bm * block_m + m * wm + i, bn * block_n + n * wn + j
+                            if row < rows and e < experts:
+                                Logits[row, e] = acc[m, n]
 
     return kernel
 
@@ -181,8 +186,9 @@ def _router_topk(experts: int, top_k: int, has_bias: bool, normalize: bool, use_
         TopIndices: T.Tensor((rows, top_k), T.int64),
         Scores: T.Tensor((0 if use_status else rows, top_k + 1), T.float32),
     ):
-        with T.Kernel(rows, threads=32 if block <= 256 else 128) as row:
+        with T.Kernel(rows, threads=min(128, block)) as row:
             quality = T.alloc_fragment((block,), T.float32)
+            scores = T.alloc_fragment((block,), T.float32)
             remaining = T.alloc_fragment((block,), T.int32)
             candidates = T.alloc_fragment((block,), T.int32)
             high = T.alloc_fragment((1,), T.float32)
@@ -195,6 +201,7 @@ def _router_topk(experts: int, top_k: int, has_bias: bool, normalize: bool, use_
                     remaining[e] = 0
                     if e < experts:
                         score = T.sigmoid(Logits[row, e])
+                        scores[e] = score
                         if has_bias:
                             score += Bias[e]
                         quality[e] = T.if_then_else(T.isnan(score), T.infinity(T.float32), score)
@@ -205,17 +212,16 @@ def _router_topk(experts: int, top_k: int, has_bias: bool, normalize: bool, use_
                         candidates[e] = T.if_then_else(remaining[e] != 0 and quality[e] == high[0], e, experts)
                     T.reduce_min(candidates, first, dim=0)
                     index = first[0]
-                    value = T.sigmoid(Logits[row, index])
-                    if normalize:
-                        denominator += value
-                    if T.get_thread_binding() == 0:
-                        TopIndices[row, i] = T.cast(index, T.int64)
-                        selected[i] = value
                     for e in T.Parallel(block):
                         if e == index:
+                            TopIndices[row, i] = T.cast(e, T.int64)
+                            selected[i] = scores[e]
                             quality[e] = -T.infinity(T.float32)
                             remaining[e] = 0
                 T.sync_threads()
+                if normalize:
+                    for i in T.serial(top_k):
+                        denominator += selected[i]
                 if not use_status and T.get_thread_binding() == 0:
                     Scores[row, top_k] = denominator + 1e-20
                 for i in T.Parallel(top_k):
@@ -238,14 +244,16 @@ def moe_router(flat, weight, bias, top_k, routed_scale, normalize, status=None):
     experts = weight.shape[0]
     dtype = str(weight.dtype).removeprefix("torch.")
     if rows <= 16:
-        config = (2 if rows <= 2 else 4, 1, 1, 1)
+        config = (min(tilelang.next_power_of_2(rows), 4), 1, 1, 1)
     else:
-        config = (8, 8, 2 if rows < 256 else 4, 2)
+        config = (8, 10, 2, 2) if rows < 256 else (8, 8, 4, 2)
         flat, weight = _aligned(flat), _aligned(weight)
-    logits = _router_logits(channels, experts, dtype, *config)(flat, weight)
-    weights, indices, scores = _router_topk(experts, top_k, bias is not None, normalize, status is not None)(
-        logits, logits.new_empty(0) if bias is None else bias,
-        flat.new_empty(0, dtype=torch.int32) if status is None else status, routed_scale,
+    use_status = status is not None
+    if not use_status:
+        status = flat.new_empty(0, dtype=torch.int32)
+    logits = _router_logits(channels, experts, dtype, *config, use_status)(flat, weight, status)
+    weights, indices, scores = _router_topk(experts, top_k, bias is not None, normalize, use_status)(
+        logits, logits.new_empty(0) if bias is None else bias, status, routed_scale,
     )
     return logits, weights, indices, scores
 
@@ -402,7 +410,8 @@ def _deepembed_lookup(rank, vocab, id_dtype, backward=False, need_dp=False, need
                 T.device_assert(row >= rows or (token >= 0 and token < vocab), "input_ids must index s_emb")
                 tokens[i] = token
             if not backward or need_dp:
-                for i, j in T.Parallel(block_rows, rank):
+                # Emb can be a contiguous view starting inside a vector.
+                for i, j in T.Parallel(block_rows, rank, coalesced_width=T.int32(1)):
                     row, token = br * block_rows + i, tokens[i]
                     if row < rows:
                         acc = T.alloc_var(T.float32, init=0.0)
@@ -433,12 +442,12 @@ def _deepembed_lookup(rank, vocab, id_dtype, backward=False, need_dp=False, need
 
 
 @tilelang.jit(pass_configs=_PASSES)
-def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, backward=False, small=False):
+def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, backward=False, small=False, scalar_rosa=False):
     rows = T.dynamic("rows")
     # Narrow the output tile for decode without changing the K sequence.
     wide = channels % 128 == 0 and not small
     block_m = 16 if small else (64 if backward and wide else 32)
-    block_n, block_k = (128 if wide else 64), _MMA_K
+    block_n, block_k = (32 if small else 128 if wide else 64), _MMA_K
     policy = T.GemmWarpPolicy.Square if wide else T.GemmWarpPolicy.FullCol
     row_shape = (rows, channels)
 
@@ -486,18 +495,20 @@ def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, ba
                     token = T.if_then_else(row < rows, RosaIDs[row], T.cast(-1, id_dtype))
                     T.device_assert(token < vocab, "nonnegative rosa_tokens must index rosa_emb")
                     ids[i] = token
-                for k in T.Pipelined(T.ceildiv(rosa_dim, block_k), num_stages=2):
-                    for i, j in T.Parallel(block_m, block_k):
-                        token, inner = ids[i], k * block_k + j
-                        embedding[i, j] = T.if_then_else(
-                            token >= 0 and token < vocab and inner < rosa_dim, RosaEmb[token, inner], T.bfloat16(0)
-                        )
-                    for i, j in T.Parallel(block_n, block_k):
-                        col, inner = bn * block_n + i, k * block_k + j
-                        projection[i, j] = T.if_then_else(
-                            col < channels and inner < rosa_dim, RosaProj[col, inner], T.bfloat16(0)
-                        )
-                    T.gemm(embedding, projection, rosa, transpose_B=True, policy=policy)
+                # A single-token miss contributes zero without loading the projection.
+                if rows != 1 or ids[0] >= 0:
+                    for k in T.Pipelined(T.ceildiv(rosa_dim, block_k), num_stages=2):
+                        for i, j in T.Parallel(block_m, block_k, coalesced_width=T.int32(1) if scalar_rosa else None):
+                            token, inner = ids[i], k * block_k + j
+                            embedding[i, j] = T.if_then_else(
+                                token >= 0 and token < vocab and inner < rosa_dim, RosaEmb[token, inner], T.bfloat16(0)
+                            )
+                        for i, j in T.Parallel(block_n, block_k):
+                            col, inner = bn * block_n + i, k * block_k + j
+                            projection[i, j] = T.if_then_else(
+                                col < channels and inner < rosa_dim, RosaProj[col, inner], T.bfloat16(0)
+                            )
+                        T.gemm(embedding, projection, rosa, transpose_B=True, policy=policy)
             # Load and store contiguous tiles separately from the math so
             # TileLang can vectorize global memory accesses.
             output_values = T.alloc_fragment((block_m, block_n), T.bfloat16)
@@ -772,7 +783,7 @@ def _forward(routed, shared, normed, ids, s_emb, s1, s2, s0, rosa_ids, rosa_emb,
         )
         ss = torch.empty_like(p)
         _deepembed_lookup(rank, s_emb.shape[0], _id_dtype(ids))(
-            p, _kernel_input(ids.reshape(-1)), _kernel_input(s_emb).view(-1, rank, rank),
+            p, _kernel_input(ids.reshape(-1)), s_emb.contiguous().view(-1, rank, rank),
             empty, ss, rows.new_empty(0, dtype=torch.float32),
         )
     rosa_dim = 0 if rosa_emb is None else rosa_emb.shape[1]
@@ -780,12 +791,12 @@ def _forward(routed, shared, normed, ids, s_emb, s1, s2, s0, rosa_ids, rosa_emb,
     y = torch.empty_like(rows)
     _epilogue(
         rows.shape[1], rank, rosa_dim, vocab, _id_dtype(rosa_ids), shared is not None, res is not None,
-        small=rows.shape[0] <= 32,
+        small=rows.shape[0] <= 32, scalar_rosa=rosa_emb is not None and rosa_emb.data_ptr() % 16 != 0,
     )(
         rows, empty if shared is None else _rows(shared), ss,
         empty if s2 is None else _kernel_input(s2), empty if s0 is None else _kernel_input(s0),
         rows.new_empty(0, dtype=torch.int32) if rosa_ids is None else _kernel_input(rosa_ids.reshape(-1)),
-        empty if rosa_emb is None else _kernel_input(rosa_emb), empty if rosa_proj is None else _kernel_input(rosa_proj),
+        empty if rosa_emb is None else rosa_emb.contiguous(), empty if rosa_proj is None else _kernel_input(rosa_proj),
         empty if res is None else _rows(res), empty, y,
     )
     return y.view_as(routed), p, ss
@@ -851,7 +862,7 @@ def _vjp(dy, saved, needed):
             _epilogue_input_vjp(channels, rank, has_shared)(dy, rows, shared_rows, weight, dss)
             dp = torch.empty_like(p) if need_dp else empty
             emb_shape = (s_emb.shape[0], rank, rank)
-            emb = _kernel_input(s_emb).view(emb_shape) if need_dp else empty
+            emb = s_emb.contiguous().view(emb_shape) if need_dp else empty
             accum = s_emb.new_zeros(emb_shape, dtype=torch.float32) if needed[4] else s_emb.new_empty(0, dtype=torch.float32)
             _deepembed_lookup(rank, s_emb.shape[0], _id_dtype(ids), True, need_dp, needed[4])(
                 p, _kernel_input(ids.reshape(-1)), emb, dss, dp, accum,

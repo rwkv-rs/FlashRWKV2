@@ -38,6 +38,25 @@ def _torch_router(flat, weight, correction, top_k):
     return weights / (weights.sum(-1, keepdim=True) + 1e-20), indices
 
 
+def _check_router_vjp(actual, reference, inputs, upstream):
+    weights, indices = actual
+    ref_weights, ref_indices = reference
+    ids, order = indices.sort(dim=1)
+    ref_ids, ref_order = ref_indices.sort(dim=1)
+    torch.testing.assert_close(ids, ref_ids)
+    torch.testing.assert_close(weights.gather(1, order), ref_weights.gather(1, ref_order), atol=2e-6, rtol=2e-6)
+
+    # PyTorch's unsorted top-k needs the same adjoint per expert, even during timing.
+    ref_upstream = torch.empty_like(upstream).scatter_(1, ref_order, upstream.gather(1, order))
+    dx, dw = torch.autograd.grad(weights, inputs, upstream)
+    ref_dx, ref_dw = torch.autograd.grad(ref_weights, inputs, ref_upstream)
+    for grad, expected, tolerance in ((dx, ref_dx, 1e-3), (dw, ref_dw, 2e-5)):
+        error = torch.linalg.vector_norm(grad.float() - expected.float())
+        norm = torch.linalg.vector_norm(expected.float()).clamp_min(1e-8)
+        assert error <= tolerance * norm, (error.item(), norm.item())
+    return ref_upstream
+
+
 def benchmark_rosa(args):
     from flashrwkv2.cmix import infer_cmix_rosa_forward_varlen, prepare_cmix_rosa_state, pretrain_cmix_rosa_forward
 
@@ -97,7 +116,7 @@ def benchmark_rwkv7s(args):
         x = random(args.batch, args.seqlen, channels)
         mix, initial = random(channels), random(args.batch, channels)
         inputs = (x, mix, initial)
-        upstream = (torch.randn_like(x), torch.randn_like(initial))
+        upstream = ref_upstream = (torch.randn_like(x), torch.randn_like(initial))
 
         def fused():
             return pretrain_cmix_tokenshift_bf16(
@@ -119,12 +138,16 @@ def benchmark_rwkv7s(args):
         upstream = torch.randn(rows, args.top_k, device="cuda")
         routed_scale = 1.0
 
-        def fused():
-            return pretrain_cmix_router_bf16(flat, weight, correction, args.top_k, routed_scale, True)[1]
+        def fused(with_ids=False):
+            _, weights, indices = pretrain_cmix_router_bf16(flat, weight, correction, args.top_k, routed_scale, True)
+            return (weights, indices) if with_ids else weights
 
-        def eager():
-            return _torch_router(flat, weight, correction, args.top_k)[0] * routed_scale
+        def eager(with_ids=False):
+            weights, indices = _torch_router(flat, weight, correction, args.top_k)
+            weights = weights * routed_scale
+            return (weights, indices) if with_ids else weights
 
+        ref_upstream = _check_router_vjp(fused(with_ids=True), eager(with_ids=True), inputs, upstream)
         name = "pretrain_cmix_router_bf16"
         settings = {
             "experts": args.experts,
@@ -149,7 +172,7 @@ def benchmark_rwkv7s(args):
         rosa_ids[::4] = -1
         metadata = (ids, rosa_ids)
         inputs = (routed, shared, normed, res, s_emb, s1, s2, s0, rosa_emb, rosa_proj)
-        upstream = torch.randn_like(routed)
+        upstream = ref_upstream = torch.randn_like(routed)
 
         def fused():
             return pretrain_cmix_deepembed_rosa_bf16(
@@ -177,7 +200,7 @@ def benchmark_rwkv7s(args):
         "seed": args.seed,
         **settings,
         "tilelang": measure_training_cuda(fused, inputs, upstream, timing_mode=args.timing_mode, metadata=metadata),
-        "torch": measure_training_cuda(eager, inputs, upstream, timing_mode=args.timing_mode, metadata=metadata),
+        "torch": measure_training_cuda(eager, inputs, ref_upstream, timing_mode=args.timing_mode, metadata=metadata),
     }
 
 

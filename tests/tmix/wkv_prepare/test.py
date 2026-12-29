@@ -612,6 +612,11 @@ def test_pretrain_tmix_projection_batch_invariance_and_gradients():
     for grad, ref in zip(grads, ref_grads, strict=True):
         assert_relative_rmse(grad, ref, 0.002)
 
+    compiled = torch.compile(pretrain_tmix_projection_bf16, fullgraph=True)
+    frozen = compiled(inputs, weight.detach())
+    assert torch.equal(frozen, actual)
+    assert torch.equal(torch.autograd.grad(frozen, inputs, dy)[0], grads[0])
+
 
 @cuda
 @pytest.mark.cuda
