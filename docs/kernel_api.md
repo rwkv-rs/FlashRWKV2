@@ -696,7 +696,7 @@ Inactive rows and batches with invalid metadata return token ID `-1` and
 
 ## Training
 
-All training operators support autograd, frozen base weights, and `torch.compile(fullgraph=True)`.
+Differentiable training operators support autograd, frozen base weights, and `torch.compile(fullgraph=True)`.
 
 ### `pretrain_tmix_tokenshift_bf16`
 
@@ -1026,6 +1026,8 @@ pretrain_head_logprob_stats(logits: torch.Tensor) -> tuple[torch.Tensor, torch.T
 
 For contiguous CUDA FP32 logits of shape `[N, V]`, returns `(maximum, logsum)` as two contiguous FP32 tensors of shape `[N]` on the same device. Each row's `logsum` is the log of the sum of exponentials **after subtracting the row maximum**. Masked entries set to `-inf` contribute zero.
 
+A fully masked row returns `(-inf, -inf)`. Each row must contain at least one finite logit to compute normalized log-probabilities.
+
 ```python
 maximum, logsum = flashrwkv2.pretrain_head_logprob_stats(logits)
 selected = logits.gather(1, targets[:, None]).squeeze(1)
@@ -1110,7 +1112,7 @@ Memory-bounded chunked LM head projection + `train_temp` L2Wrap cross-entropy fo
 
 ### `torch.compile(fullgraph=True)` & Packed `cu_seqlens`
 
-- Training operators use `torch.library.custom_op` to call the same TileLang forward and backward kernels in compiled graphs. Use `emulate_precision_casts` to preserve BF16 rounding in surrounding Inductor operations.
+- Differentiable training operators use `torch.library.custom_op` to call the same TileLang forward and backward kernels in compiled graphs. Use `emulate_precision_casts` to preserve BF16 rounding in surrounding Inductor operations.
 
   ```python
   compiled_model = torch.compile(

@@ -58,11 +58,22 @@ def test_head_logprob_stats_preserve_ce_slice_reduction(vocab):
         for i, band in enumerate(logits.split(_VOCAB_TILE, dim=1))
     ]
     high, denominator, selected = (torch.cat(parts, dim=1) for parts in zip(*partials, strict=True))
+    if vocab in (17410, 17412):
+        # Rounding the final logsum can hide a different reduction order in the tail tile.
+        slice_pack = 8 if torch.cuda.get_device_capability(logits.device)[0] >= 10 else 4
+        _, stats_denominator, _ = partial_stats(vocab, with_targets=False, slice_pack=slice_pack)(
+            logits, targets.new_empty(0), 0,
+        )
+        assert torch.equal(stats_denominator.view(torch.int32), denominator.view(torch.int32))
     loss, ce_logsum, ce_maximum = finish_stats(vocab)(selected, targets, high, denominator)
     maximum, logsum = pretrain_head_logprob_stats(logits)
     logprob = (logits.gather(1, targets[:, None]).squeeze(1) - maximum) - logsum
     for actual, expected in ((maximum, ce_maximum), (logsum, ce_logsum), (logprob, -loss)):
         assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+    logits[0, 0] = -torch.inf
+    maximum, logsum = pretrain_head_logprob_stats(logits[:1])
+    assert torch.isneginf(maximum).all() and torch.isneginf(logsum).all()
 
 
 @pytest.mark.cuda
