@@ -36,7 +36,7 @@ from .cmix import (
     pretrain_cmix_tokenshift_bf16,
 )
 from .embedding import infer_embedding_ln0_forward_varlen
-from .head.ce import pretrain_head_ce_bf16
+from .head.ce import pretrain_head_ce_bf16, pretrain_head_logprob_stats
 from .head.l2wrap_ce import pretrain_head_l2wrap_ce_bf16
 from .head.linear import (
     infer_head_linear_all_forward_varlen,
@@ -116,6 +116,7 @@ __all__ = [
     "pretrain_head_ce_bf16",
     "pretrain_head_l2wrap_ce_bf16",
     "pretrain_head_linear_bf16",
+    "pretrain_head_logprob_stats",
     "pretrain_l2wrap_ce_bf16",
     "pretrain_tmix_projection_bf16",
     "pretrain_tmix_readout_bf16",

@@ -192,4 +192,26 @@ def pretrain_head_ce_bf16(
     return _compiled_head_loss(*args)[0] if torch.compiler.is_compiling() else _HeadCE.apply(*args)
 
 
-__all__ = ["pretrain_head_ce_bf16"]
+@torch.no_grad()
+def pretrain_head_logprob_stats(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return FP32 row maxima and shifted log sums for ``(selected - maximum) - logsum``."""
+    if logits.ndim != 2 or logits.numel() == 0:
+        raise ValueError("logits must have nonempty shape [N,V]")
+    if not logits.is_cuda or logits.dtype != torch.float32 or not logits.is_contiguous():
+        raise ValueError("logits must be contiguous CUDA float32")
+
+    from .tilelang import finish_stats, partial_stats
+
+    vocab = logits.shape[1]
+    # TileLang loads up to 256 bits on SM100+ and 128 bits on earlier GPUs.
+    # Keep the direct vectorized path when the row layout matches every CE slice.
+    slice_pack = 0
+    if (vocab > _VOCAB_TILE and vocab % 8) or logits.data_ptr() % 32:
+        slice_pack = 8 if torch.cuda.get_device_capability(logits.device)[0] >= 10 else 4
+    targets = logits.new_empty(0, dtype=torch.int64)
+    high, denominator, selected = partial_stats(vocab, with_targets=False, slice_pack=slice_pack)(logits, targets, 0)
+    _, logsum, maximum = finish_stats(vocab, with_targets=False)(selected, targets, high, denominator)
+    return maximum, logsum
+
+
+__all__ = ["pretrain_head_ce_bf16", "pretrain_head_logprob_stats"]

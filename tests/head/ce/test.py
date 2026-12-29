@@ -8,7 +8,82 @@ import pytest
 import torch
 from torch.nn import functional
 
-from flashrwkv2.head.ce import pretrain_head_ce_bf16
+from flashrwkv2.head.ce import pretrain_head_ce_bf16, pretrain_head_logprob_stats
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("vocab", [16397, 65536])
+def test_head_logprob_stats_match_streaming_ce_bitwise(vocab):
+    from flashrwkv2 import pretrain_head_linear_bf16
+    from flashrwkv2.head.ce import _compiled_head_loss
+
+    torch.manual_seed(137)
+    targets = torch.tensor([0, -100, 1023, 1024, 2048, 16383, 16384, vocab - 1], device="cuda")
+    hidden = (torch.rand(1, targets.numel(), 32, device="cuda") + 0.25).bfloat16()
+    weight = torch.randn(vocab, 32, device="cuda", dtype=torch.bfloat16) * 0.125
+    # Positive inputs make this whole tile -inf, including a selected token.
+    weight[2048:3072] = -torch.inf
+    loss, ce_logsum, ce_maximum = _compiled_head_loss(hidden, weight, targets, None, None, 1.0, False, 3, 3)
+    active = (targets != -100).nonzero().flatten()
+    logits = pretrain_head_linear_bf16(hidden[0, active], weight)
+    maximum, logsum = pretrain_head_logprob_stats(logits.requires_grad_())
+    for actual, expected in ((maximum, ce_maximum[active]), (logsum, ce_logsum[active])):
+        assert actual.shape == (active.numel(),) and actual.dtype == torch.float32
+        assert actual.device == logits.device and actual.is_contiguous() and not actual.requires_grad
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+    selected = logits.gather(1, targets[active, None]).squeeze(1)
+    logprob = (selected - maximum) - logsum
+    assert torch.isneginf(logprob[targets[active] == 2048]).all()
+    assert torch.equal(logprob.view(torch.int32), (-loss[active]).view(torch.int32))
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("vocab", [16397, 17410, 17412, 65536])
+def test_head_logprob_stats_preserve_ce_slice_reduction(vocab):
+    from flashrwkv2.head.ce import _VOCAB_TILE
+    from flashrwkv2.head.ce.tilelang import finish_stats, partial_stats
+
+    torch.manual_seed(20317)
+    rows = 256 if vocab == 16397 else 32
+    targets = torch.randint(vocab, (rows,), device="cuda")
+    logits = torch.randn(rows, vocab, device="cuda")
+    if vocab == 65536:
+        logits = functional.pad(logits.flatten(), (1, 0))[1:].view_as(logits)
+    logits[0, 1:] = -torch.inf
+    targets[0] = 0
+    partials = [
+        partial_stats(band.shape[1])(band.contiguous(), targets, i * _VOCAB_TILE)
+        for i, band in enumerate(logits.split(_VOCAB_TILE, dim=1))
+    ]
+    high, denominator, selected = (torch.cat(parts, dim=1) for parts in zip(*partials, strict=True))
+    loss, ce_logsum, ce_maximum = finish_stats(vocab)(selected, targets, high, denominator)
+    maximum, logsum = pretrain_head_logprob_stats(logits)
+    logprob = (logits.gather(1, targets[:, None]).squeeze(1) - maximum) - logsum
+    for actual, expected in ((maximum, ce_maximum), (logsum, ce_logsum), (logprob, -loss)):
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.cuda
+@pytest.mark.cuda_graph
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_head_logprob_stats_replay_with_changed_masks():
+    torch.manual_seed(138)
+    logits = torch.randn(3, 65536, device="cuda")
+    pretrain_head_logprob_stats(logits)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        maximum, logsum = pretrain_head_logprob_stats(logits)
+    logits[0, :16384] = -torch.inf
+    logits[1, 1::2] = -torch.inf
+    logits[2, 16384:] = -torch.inf
+    graph.replay()
+    assert torch.equal(maximum, logits.amax(dim=1))
+    expected = torch.logsumexp(logits.double() - maximum[:, None], dim=1)
+    torch.testing.assert_close(logsum, expected.float(), rtol=1e-6, atol=1e-6)
+    for captured, eager in zip((maximum, logsum), pretrain_head_logprob_stats(logits), strict=True):
+        assert torch.equal(captured.view(torch.int32), eager.view(torch.int32))
 
 
 def test_frozen_head_fp32_cache_tracks_mutation_and_weight_lifetime():
