@@ -42,6 +42,7 @@ All root-exported operators can be imported directly from `flashrwkv2` (e.g., `f
   - [CMix ROSA token IDs](#pretrain_cmix_rosa_forward)
   - [CMix DeepEmbed and ROSA](#pretrain_cmix_deepembed_rosa_bf16)
   - [LM Head Linear](#pretrain_head_linear_bf16)
+  - [LM Head Log-Probability Statistics](#pretrain_head_logprob_stats)
   - [Chunked LM Head Cross-Entropy](#pretrain_head_ce_bf16)
   - [L2Wrap Cross-Entropy](#pretrain_l2wrap_ce_bf16)
   - [Chunked LM Head L2Wrap Cross-Entropy](#pretrain_head_l2wrap_ce_bf16)
@@ -1014,6 +1015,26 @@ pretrain_head_linear_bf16(
 ```
 
 Differentiable projection from `x: bfloat16 [..., C]` and `weight: bfloat16 [V, C]` to `float32 [..., V]` logits.
+
+---
+
+### `pretrain_head_logprob_stats`
+
+```python
+pretrain_head_logprob_stats(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
+```
+
+For contiguous CUDA FP32 logits of shape `[N, V]`, returns `(maximum, logsum)` as two contiguous FP32 tensors of shape `[N]` on the same device. Each row's `logsum` is the log of the sum of exponentials **after subtracting the row maximum**. Masked entries set to `-inf` contribute zero.
+
+```python
+maximum, logsum = flashrwkv2.pretrain_head_logprob_stats(logits)
+selected = logits.gather(1, targets[:, None]).squeeze(1)
+logprob = (selected - maximum) - logsum
+```
+
+Use this subtraction order to match the negative per-token loss from [chunked head CE](#pretrain_head_ce_bf16) for the same logits and valid targets. Both paths use the same 1024-column reduction tiles, including the final partial tile. The statistics call reads existing logits directly and needs only per-tile intermediate statistics. Chunked CE continues to project the vocabulary in slices of up to 16384 columns.
+
+This forward-only operator supports CUDA Graph capture after warmup. Callers that need gradients through normalization supply the corresponding backward pass.
 
 ---
 
