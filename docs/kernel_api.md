@@ -29,12 +29,14 @@ All root-exported operators can be imported directly from `flashrwkv2` (e.g., `f
   - [Sampling](#setup_sampling_states--infer_sampling_forward_varlen)
 - [Training Operators](#training)
   - [TMix TokenShift](#pretrain_tmix_tokenshift_bf16)
+  - [TMix Projection](#pretrain_tmix_projection_bf16)
   - [TMix WKV Prepare](#pretrain_tmix_wkv_prepare_bf16)
   - [TMix WKV Prepare from K/V](#pretrain_tmix_wkv_prepare_from_kv_bf16)
   - [TMix WKV7 Recurrence](#pretrain_tmix_wkv7_recurrent_bf16)
   - [RL / Infinite-Context WKV7 Recurrence](#rl_infctx_tmix_wkv7_recurrent_bf16)
   - [TMix Readout](#pretrain_tmix_readout_bf16)
   - [CMix (ChannelMix)](#pretrain_cmix_bf16)
+  - [CMix Shared Experts](#pretrain_cmix_shared_experts_bf16)
   - [CMix TokenShift](#pretrain_cmix_tokenshift_bf16)
   - [CMix ROSA token IDs](#pretrain_cmix_rosa_forward)
   - [CMix DeepEmbed and ROSA](#pretrain_cmix_deepembed_rosa_bf16)
@@ -719,6 +721,18 @@ Differentiable six-way TokenShift supporting dense (`[B, T, C]`, `cu_seqlens=Non
 
 ---
 
+### `pretrain_tmix_projection_bf16`
+
+```python
+pretrain_tmix_projection_bf16(inputs: torch.Tensor, weight: torch.Tensor) -> torch.Tensor
+```
+
+Projects BF16 `inputs [..., C]` with BF16 `weight [O, C]` and returns BF16 `[..., O]`. The projection preserves all leading dimensions and supports gradients for both operands. Use the same call in training, prefill and decode to preserve each row's FP32 accumulation order across batch sizes.
+
+For separate K/V projections, pass the projected key and value to [TMix WKV Prepare from K/V](#pretrain_tmix_wkv_prepare_from_kv_bf16).
+
+---
+
 ### `pretrain_tmix_wkv_prepare_bf16`
 
 ```python
@@ -900,6 +914,20 @@ Differentiable ChannelMix on dense (`[B, T, C]`) or packed (`[N, C]` with `cu_se
 
 - **Weights**: `key_weight: bfloat16 [F, C]`; **`value_weight: bfloat16 [C, F]`** (training layout, transposed relative to inference).
 - **Returns**: `bfloat16` matching `x.shape`, or `(output, final_shift)` (`bfloat16 [B, C]`) when `return_final_state=True`.
+
+---
+
+### `pretrain_cmix_shared_experts_bf16`
+
+```python
+pretrain_cmix_shared_experts_bf16(
+    mixed: torch.Tensor, up_weight: torch.Tensor, down_weight: torch.Tensor,
+) -> torch.Tensor
+```
+
+Pass already shifted BF16 rows `mixed [N, C]` to the shared experts. Training, prefill and decode use the same BF16 weights `up_weight [F, C]` and `down_weight [C, F]`. The operator applies the up projection, ReLU² and the down projection, rounding to BF16 after each step. It returns BF16 `[N, C]` and supports gradients for all three inputs.
+
+For dense [CMix TokenShift](#pretrain_cmix_tokenshift_bf16) output, flatten the batch and time dimensions before this call. The shared experts leave the shift state untouched.
 
 ---
 

@@ -12,6 +12,7 @@ from flashrwkv2.cmix import (
     infer_cmix_forward_varlen,
     pretrain_cmix_bf16,
     pretrain_cmix_deepembed_rosa_bf16,
+    pretrain_cmix_shared_experts_bf16,
     pretrain_cmix_tokenshift_bf16,
 )
 from flashrwkv2.tmix.wkv7 import prepare_tmix_wkv7_recurrent_metadata
@@ -105,6 +106,26 @@ def test_pretrain_cmix_matches_reference(shape, zero_shift) -> None:
         torch.testing.assert_close(actual_grad, ref_grad, atol=0.06, rtol=0.06)
     if zero_shift:
         assert torch.equal(pretrain_cmix_bf16(x, x_k, key, value), actual[0])
+
+
+def test_pretrain_cmix_shared_experts_batch_invariance_and_gradients():
+    torch.manual_seed(1203)
+    mixed = _leaf((130, 768))
+    up, down = _leaf((128, 768), 0.03), _leaf((768, 128), 0.03)
+    actual = pretrain_cmix_shared_experts_bf16(mixed, up, down)
+    assert actual.shape == mixed.shape and actual.dtype == torch.bfloat16
+    with torch.no_grad():
+        parts = [pretrain_cmix_shared_experts_bf16(x, up, down) for x in mixed.split((1, 16, 113))]
+        assert torch.equal(actual.view(torch.int16), torch.cat(parts).view(torch.int16))
+
+    features = _linear_reference(mixed, up)
+    expected = _linear_reference(features.float().relu().square().bfloat16(), down)
+    leaves, dy = (mixed, up, down), torch.randn_like(actual)
+    grads = torch.autograd.grad(actual, leaves, dy)
+    ref_grads = torch.autograd.grad(expected, leaves, dy)
+    assert_relative_rmse(actual, expected, 0.002)
+    for grad, ref in zip(grads, ref_grads, strict=True):
+        assert_relative_rmse(grad, ref, 0.002)
 
 
 def _infer_cmix_inputs(rows, channels, features, num_slots):
@@ -338,7 +359,6 @@ def test_cmix_nora_training(stateful):
     (2048, 8192, (1, 3, 7, 117)),
 ))
 def test_cmix_training_packed_and_decode_are_bitwise_equal(channels, features, lengths):
-    from flashrwkv2.cmix import _project
     from flashrwkv2.post_norm.tilelang import norm
 
     torch.manual_seed(103)
@@ -375,8 +395,7 @@ def test_cmix_training_packed_and_decode_are_bitwise_equal(channels, features, l
     mixed, final = pretrain_cmix_tokenshift_bf16(
         train_x, train_mix, cu_seqlens=cu, initial_shift=train_initial, return_final_state=True,
     )
-    adapters = ((None, None, 1.0, False),) * 2
-    separated = (_project(mixed, train_key, train_value, adapters), final)
+    separated = (pretrain_cmix_shared_experts_bf16(mixed, train_key, train_value), final)
     for actual, reference in zip(separated, training, strict=True):
         assert torch.equal(actual, reference)
     assert torch.equal(training[0], dense_output)

@@ -141,6 +141,18 @@ def pretrain_cmix_bf16(
     return (output, final) if return_final_state else output
 
 
+def pretrain_cmix_shared_experts_bf16(
+    mixed: torch.Tensor,
+    up_weight: torch.Tensor,
+    down_weight: torch.Tensor,
+) -> torch.Tensor:
+    """Apply the differentiable shared FFN to already shifted BF16 rows ``[N,C]``."""
+    if not mixed.is_cuda or mixed.dtype != torch.bfloat16:
+        raise ValueError("CMix shared experts require CUDA bfloat16 mixed input")
+    adapters = _check_projection(mixed, up_weight, down_weight, adapters=((None, None, 1.0, False),) * 2)
+    return _project(mixed, up_weight, down_weight, adapters)
+
+
 def pretrain_cmix_tokenshift_bf16(
     x: torch.Tensor,
     x_k: torch.Tensor,
@@ -692,5 +704,6 @@ __all__ = [
     "pretrain_cmix_bf16",
     "pretrain_cmix_deepembed_rosa_bf16",
     "pretrain_cmix_rosa_forward",
+    "pretrain_cmix_shared_experts_bf16",
     "pretrain_cmix_tokenshift_bf16",
 ]
