@@ -757,7 +757,7 @@ def test_pretrain_cmix_deepembed_rosa_saves_only_low_rank_activations():
     ((4096, 224, 4, True, True), (256, 360, 6, False, False), (256, 60, 6, True, False)),
 )
 def test_cmix_moe_prep_reference_and_packed_decode_parity(channels, experts, top_k, quantize, normalize):
-    from flashrwkv2 import infer_cmix_postnorm_tokenshift_forward_varlen
+    from flashrwkv2 import infer_cmix_postnorm_tokenshift_forward_varlen, pretrain_cmix_router_bf16
 
     torch.manual_seed(20261129 + experts)
     rows = 6
@@ -825,9 +825,10 @@ def test_cmix_moe_prep_reference_and_packed_decode_parity(channels, experts, top
         decoded = infer_cmix_postnorm_tokenshift_forward_varlen(
             x[row:row + 1], res[row:row + 1], weight, bias, x_k, router, top_k,
             shift_state_pool=decode, cu_seqlens=one, state_indices=slots[sequence:sequence + 1],
+            e_score_correction_bias=correction, routed_scaling_factor=scaling, norm_topk_prob=normalize,
             max_seqlen=1, quantize_fp8=quantize,
         )
-        for packed, step in zip((summed, normed, flat), decoded[:3], strict=True):
+        for packed, step in zip((summed, normed, flat, weights, indices), decoded[:5], strict=True):
             assert torch.equal(packed[row:row + 1], step)
         if quantize:
             assert torch.equal(flat_fp8[row:row + 1].view(torch.uint8), decoded[5].view(torch.uint8))
@@ -837,6 +838,14 @@ def test_cmix_moe_prep_reference_and_packed_decode_parity(channels, experts, top
     assert torch.equal(state[[0, 2]], initial[[0, 2]])
 
     if experts == 224:
+        packed = torch.cat((flat, _bf16((577 - rows, channels))))
+        routed = pretrain_cmix_router_bf16(packed, router, correction, top_k, scaling, normalize)
+        assert torch.equal(routed[1][:rows], weights)
+        assert torch.equal(routed[2][:rows], indices)
+        for n in (1, 32, 33):
+            result = pretrain_cmix_router_bf16(packed[:n], router, correction, top_k, scaling, normalize)
+            for short, long in zip(result, routed, strict=True):
+                assert torch.equal(short, long[:n])
         final_state = state.clone()
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
@@ -847,6 +856,7 @@ def test_cmix_moe_prep_reference_and_packed_decode_parity(channels, experts, top
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             captured = run(graph_ticket)
+            captured_router = pretrain_cmix_router_bf16(packed, router, correction, top_k, scaling, normalize)
         state.copy_(initial)
         graph.replay()
         assert torch.equal(state, final_state)
@@ -854,6 +864,46 @@ def test_cmix_moe_prep_reference_and_packed_decode_parity(channels, experts, top
             assert torch.equal(actual, expected)
         assert torch.equal(captured[5].view(torch.uint8), flat_fp8.view(torch.uint8))
         assert torch.equal(captured[6], flat_scale)
+        for actual, expected in zip(captured_router, routed, strict=True):
+            assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize(("normalize", "loss"), ((True, "weights"), (False, "both"), (True, "logits")))
+def test_pretrain_cmix_router_fp32_and_vjp(monkeypatch, normalize, loss):
+    from flashrwkv2.cmix import pretrain_cmix_router_bf16
+
+    torch.manual_seed(20261229)
+    rows, channels, experts, top_k = 37, 65, 28, 4
+    flat = _bf16((rows, channels))
+    flat[0].zero_()  # Ties at the cutoff must select the lowest expert IDs.
+    flat.requires_grad_()
+    weight = (torch.randn(experts, channels, device="cuda") * 0.03).requires_grad_()
+    bias = torch.arange(experts, device="cuda").remainder(3) * 0.1 if normalize else None
+    scale = 1.7
+    monkeypatch.setattr(torch.backends.cuda.matmul, "fp32_precision", "ieee")
+    ref_logits = flat.float() @ weight.t()
+    scores = ref_logits.sigmoid()
+    corrected = scores if bias is None else scores + bias
+    ref_indices = corrected.argsort(dim=1, descending=True, stable=True)[:, :top_k]
+    ref_weights = scores.gather(1, ref_indices)
+    if normalize:
+        ref_weights = ref_weights / (ref_weights.sum(dim=1, keepdim=True) + 1e-20)
+    ref_weights = ref_weights * scale
+    outputs = {"weights": (ref_weights,), "logits": (ref_logits,), "both": (ref_logits, ref_weights)}[loss]
+    upstream = tuple(torch.randn_like(output) for output in outputs)
+    expected = torch.autograd.grad(outputs, (flat, weight), upstream)
+
+    monkeypatch.setattr(torch.backends.cuda.matmul, "fp32_precision", "tf32")
+    with torch.autocast(device_type="cuda", dtype=torch.float16):
+        logits, weights, indices = pretrain_cmix_router_bf16(flat, weight, bias, top_k, scale, normalize)
+    assert logits.dtype == weights.dtype == torch.float32 and indices.dtype == torch.int64
+    assert torch.equal(indices, ref_indices)
+    torch.testing.assert_close(logits, ref_logits, atol=2e-6, rtol=2e-6)
+    torch.testing.assert_close(weights, ref_weights, atol=2e-6, rtol=2e-6)
+    outputs = {"weights": (weights,), "logits": (logits,), "both": (logits, weights)}[loss]
+    dx, dw = torch.autograd.grad(outputs, (flat, weight), upstream)
+    assert_relative_rmse(dx, expected[0], tolerance=0.001)
+    torch.testing.assert_close(dw, expected[1], atol=2e-6, rtol=2e-6)
 
 
 def test_cmix_moe_prep_rejects_invalid_inputs_before_state_write():
@@ -1011,7 +1061,7 @@ def test_cmix_moe_prefill_keeps_router_fp32_under_tf32_and_autocast(monkeypatch)
     with torch.autocast(device_type="cuda", dtype=torch.float16):
         _, _, flat, weights, indices, quantized, scale = run()
     assert torch.equal(indices, expected_indices)
-    torch.testing.assert_close(weights, expected_weights, atol=2e-6, rtol=2e-6)
+    assert torch.equal(weights, expected_weights)
     expected_fp8, expected_scale = _fp8_quant_reference(flat)
     assert torch.equal(scale, expected_scale)
     assert torch.equal(quantized.view(torch.uint8), expected_fp8.view(torch.uint8))
@@ -1053,56 +1103,68 @@ def test_cmix_moe_prefill_preserves_fp32_router_rank_with_legacy_tf32(monkeypatc
 @pytest.mark.cuda_graph
 @pytest.mark.parametrize(
     ("rows", "deepembed", "rosa", "shared", "residual"),
-    ((1, False, False, True, False), (16, True, True, True, True),
+    ((1, False, False, True, False), (577, True, True, True, True),
      (37, True, False, False, True), (64, False, True, False, False)),
 )
 def test_cmix_deepembed_rosa_epilogue_reference_and_graph(rows, deepembed, rosa, shared, residual):
     from flashrwkv2 import infer_cmix_deepembed_rosa_forward_varlen
 
     torch.manual_seed(20261202 + rows)
-    channels, rank, rosa_dim, vocab = 128, 16, 128, 13
+    channels = 4096 if deepembed and rosa else 128
+    rank, rosa_dim, vocab = 16, 128, 257
     routed = _bf16((rows, channels), 0.2)
     shared_out = _bf16((rows, channels), 0.2) if shared else None
     res = _bf16((rows, channels), 0.2) if residual else None
     expected = routed if shared_out is None else (routed.float() + shared_out.float()).bfloat16()
-    options = {}
+    activations, parameters = {}, {}
     if deepembed:
         normed = _bf16((rows, channels))
-        ids = torch.arange(rows, device="cuda", dtype=torch.int32 if rows <= 32 else torch.int64) % vocab
-        emb = _bf16((vocab, rank, rank) if rows <= 32 else (vocab, rank * rank), 0.1)
+        ids = torch.arange(rows, device="cuda", dtype=torch.int32 if rosa else torch.int64) % vocab
+        emb = _bf16((vocab, rank, rank) if rosa else (vocab, rank * rank), 0.1)
         s1, s2 = _bf16((channels, rank), 0.1), _bf16((rank, channels), 0.1)
         s0 = _bf16((channels,), 0.1) + 1
-        options.update(normed=normed, input_ids=ids, s_emb=emb, s1=s1, s2=s2, s0=s0)
+        activations.update(normed=normed, input_ids=ids)
+        parameters.update(s_emb=emb, s1=s1, s2=s2, s0=s0)
         p = (normed.float() @ s1.float()).bfloat16()
         ss = torch.bmm(p[:, None, :].float(), emb[ids.long()].reshape(rows, rank, rank).float()).squeeze(1).bfloat16()
         scale = ((ss.float() @ s2.float()).bfloat16().float() + s0.float()).bfloat16()
         expected = (expected.float() * scale.float()).bfloat16()
     if rosa:
-        tokens = torch.arange(rows, device="cuda", dtype=torch.int64 if rows <= 32 else torch.int32) % vocab
-        tokens[::2] = -(2**31)
+        tokens = torch.arange(rows, device="cuda", dtype=torch.int64 if deepembed else torch.int32) % vocab
+        tokens[1::2] = -(2**31)
         if not deepembed:
             tokens.fill_(-1)
         rosa_emb = _bf16((vocab, rosa_dim), 0.2)
         rosa_proj = _bf16((channels, rosa_dim), 0.1)
-        options.update(rosa_tokens=tokens, rosa_emb=rosa_emb, rosa_proj=rosa_proj)
+        activations.update(rosa_tokens=tokens)
+        parameters.update(rosa_emb=rosa_emb, rosa_proj=rosa_proj)
         projected = (rosa_emb[tokens.clamp_min(0).long()].float() @ rosa_proj.float().t()).bfloat16()
         expected = (expected.float() + projected.masked_fill(tokens[:, None] < 0, 0).float()).bfloat16()
     if res is not None:
         expected = (expected.float() + res.float()).bfloat16()
+        activations.update(residual=res)
+    if shared_out is not None:
+        activations.update(shared_out=shared_out)
 
-    def run():
-        return infer_cmix_deepembed_rosa_forward_varlen(routed, shared_out, residual=res, **options)
+    def run(start=0, stop=rows):
+        return infer_cmix_deepembed_rosa_forward_varlen(
+            routed[start:stop], **{name: tensor[start:stop] for name, tensor in activations.items()}, **parameters,
+        )
 
     with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=rows > 32):
         actual = run()
     assert actual.dtype == torch.bfloat16 and actual.shape == routed.shape
     assert_relative_rmse(actual, expected, tolerance=0.005)
-    if rows == 16:
+    training = pretrain_cmix_deepembed_rosa_bf16(routed, **activations, **parameters)
+    assert torch.equal(training, actual)
+    if deepembed and rosa:
+        decoded = torch.cat([run(i, i + 32) for i in range(0, rows, 32)])
+        assert torch.equal(decoded, training)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            captured = run()
+            captured = run(0, 1)
         graph.replay()
-        assert torch.equal(actual, captured)
+        assert torch.equal(training[:1], captured)
     if rosa and not deepembed:
         assert torch.equal(actual, routed)
     if rows == 1:

@@ -38,6 +38,7 @@ All root-exported operators can be imported directly from `flashrwkv2` (e.g., `f
   - [CMix (ChannelMix)](#pretrain_cmix_bf16)
   - [CMix Shared Experts](#pretrain_cmix_shared_experts_bf16)
   - [CMix TokenShift](#pretrain_cmix_tokenshift_bf16)
+  - [CMix expert router](#pretrain_cmix_router_bf16)
   - [CMix ROSA token IDs](#pretrain_cmix_rosa_forward)
   - [CMix DeepEmbed and ROSA](#pretrain_cmix_deepembed_rosa_bf16)
   - [LM Head Linear](#pretrain_head_linear_bf16)
@@ -946,6 +947,27 @@ Produces the mixed input to routed and shared experts. The shift computes `bf16(
 
 ---
 
+### `pretrain_cmix_router_bf16`
+
+```python
+logits, weights, indices = pretrain_cmix_router_bf16(
+    flat, weight, bias, top_k, routed_scale, normalize,
+)
+```
+
+Pass contiguous CUDA tensors on one device. The mixed rows `flat` are BF16
+`[N, C]`, the router `weight` is FP32 `[E, C]`, and the correction `bias` is
+FP32 `[E]` or `None`. Training, packed prefill and decode use the same FP32
+dot-product order regardless of batch size, autocast or TF32 settings.
+
+The router returns raw FP32 `logits [N, E]`, FP32 `weights [N, top_k]` and
+int64 `indices [N, top_k]`. It selects `1 <= top_k <= E` experts in descending
+order of `sigmoid(logits) + bias`, breaking ties by lower expert ID. With
+`normalize=True`, each selected sigmoid score is divided by the sum of the
+selected scores plus `1e-20`. Both modes then multiply by `routed_scale`.
+Gradients from logits and weights flow to `flat` and `weight`. The correction
+bias participates only in discrete selection.
+
 ### `pretrain_cmix_rosa_forward`
 
 ```python
@@ -973,7 +995,7 @@ Applies the RWKV-7S ChannelMix epilogue to routed expert output and optionally s
 
 Both ID tensors are CUDA `int32` or `int64` with shape `[B, T]` or `[N]`. DeepEmbed requires IDs in `[0, V)`. Negative ROSA IDs contribute zero and nonnegative IDs must be less than `V_rosa`. Backward accumulates contributions from repeated IDs into the same embedding row.
 
-The epilogue adds shared output, multiplies by the DeepEmbed scale, adds ROSA, then adds the residual. Each projection and each of those arithmetic steps rounds to BF16. DeepEmbed separately rounds the `ss @ s2` projection and the subsequent addition of `s0`. The output is contiguous BF16 matching `routed_out.shape`. With every optional input omitted it returns a differentiable copy. Backward recomputes the base and scale from caller inputs, retaining only the two `[N, R]` DeepEmbed intermediates as extra saved activations.
+Training, packed prefill and decode share the epilogue. It adds shared output, multiplies by the DeepEmbed scale, adds ROSA, then adds the optional residual. Each projection and each of those arithmetic steps rounds to BF16. DeepEmbed separately rounds the `ss @ s2` projection and the subsequent addition of `s0`. The output is contiguous BF16 matching `routed_out.shape`. With every optional input omitted it returns a differentiable copy. Backward recomputes the base and scale from caller inputs, retaining only the two `[N, R]` DeepEmbed intermediates as extra saved activations.
 
 ---
 

@@ -247,6 +247,46 @@ def _check_moe_tensor(name, tensor, anchor, shape, dtypes=(torch.bfloat16,)):
         raise ValueError(f"{name} must be 4-byte aligned")
 
 
+def _check_router(x, weight, bias, top_k, routed_scale, normalize, *, training):
+    if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+        raise ValueError("router_weight must have shape [E,C]")
+    experts = weight.shape[0]
+    dtypes = (torch.float32,) if training else (torch.float32, torch.bfloat16)
+    _check_moe_tensor("router_weight", weight, x, (experts, x.shape[1]), dtypes)
+    if bias is not None:
+        _check_moe_tensor("e_score_correction_bias", bias, x, (experts,), (torch.float32,))
+    if not isinstance(top_k, int) or isinstance(top_k, bool) or not 1 <= top_k <= experts:
+        raise ValueError("top_k must be an integer in [1,E]")
+    if not math.isfinite(routed_scale) or abs(routed_scale) > torch.finfo(torch.float32).max:
+        raise ValueError("routed_scale must be a finite FP32 scalar")
+    if not isinstance(normalize, bool):
+        raise ValueError("normalize must be a bool")
+
+
+def pretrain_cmix_router_bf16(
+    flat: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    top_k: int,
+    routed_scale: float,
+    normalize: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Route mixed BF16 rows, returning FP32 logits and gate weights plus int64 expert IDs.
+
+    The FP32 correction bias affects selection only. Both floating outputs
+    propagate gradients to the input and the FP32 router weight.
+    """
+    from .tilelang import router
+
+    if (
+        not isinstance(flat, torch.Tensor) or flat.ndim != 2 or flat.numel() == 0
+        or flat.dtype != torch.bfloat16 or not flat.is_cuda or not flat.is_contiguous()
+    ):
+        raise ValueError("flat must be contiguous CUDA BF16 with nonempty shape [N,C]")
+    _check_router(flat, weight, bias, top_k, routed_scale, normalize, training=True)
+    return router(flat, weight, bias, top_k, float(routed_scale), normalize)
+
+
 @torch.no_grad()
 def infer_cmix_postnorm_tokenshift_forward_varlen(
     x: torch.Tensor,
@@ -293,18 +333,9 @@ def infer_cmix_postnorm_tokenshift_forward_varlen(
     _check_inputs(x, weight, bias, res, eps)
     rows, channels = x.shape
     _check_moe_tensor("x_k", x_k, x, (channels,))
-    if not isinstance(router_weight, torch.Tensor) or router_weight.ndim != 2:
-        raise ValueError("router_weight must have shape [E,C]")
-    experts = router_weight.shape[0]
-    _check_moe_tensor("router_weight", router_weight, x, (experts, channels), (torch.float32, torch.bfloat16))
-    if e_score_correction_bias is not None:
-        _check_moe_tensor("e_score_correction_bias", e_score_correction_bias, x, (experts,), (torch.float32,))
-    if not isinstance(top_k, int) or isinstance(top_k, bool) or not 1 <= top_k <= experts:
-        raise ValueError("top_k must be an integer in [1,E]")
-    if not math.isfinite(routed_scaling_factor) or abs(routed_scaling_factor) > torch.finfo(torch.float32).max:
-        raise ValueError("routed_scaling_factor must be a finite FP32 scalar")
-    if not isinstance(norm_topk_prob, bool) or not isinstance(quantize_fp8, bool):
-        raise ValueError("norm_topk_prob and quantize_fp8 must be bools")
+    _check_router(x, router_weight, e_score_correction_bias, top_k, routed_scaling_factor, norm_topk_prob, training=False)
+    if not isinstance(quantize_fp8, bool):
+        raise ValueError("quantize_fp8 must be a bool")
     if not isinstance(shift_state_pool, torch.Tensor) or shift_state_pool.ndim != 2 or shift_state_pool.shape[0] == 0:
         raise ValueError("shift_state_pool must have nonempty shape [slots,C]")
     _check_moe_tensor("shift_state_pool", shift_state_pool, x, (shift_state_pool.shape[0], channels))
@@ -366,7 +397,7 @@ def infer_cmix_postnorm_tokenshift_forward_varlen(
             (flat_fp8, flat_scale), = quantize_rows(flat, status=status if live else None)
         if plan is None:
             scatter_state(shift_state_pool, final, indices, status)
-    topk_weights, topk_indices = moe_router(
+    _, topk_weights, topk_indices = moe_router(
         flat, router_weight, e_score_correction_bias, top_k, float(routed_scaling_factor),
         norm_topk_prob, status,
     )
@@ -390,7 +421,7 @@ def infer_cmix_deepembed_rosa_forward_varlen(
     residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply the packed RWKV-7S MoE output epilogue at the model's BF16 boundaries."""
-    from .tilelang import moe_epilogue
+    from .tilelang import deepembed_rosa
 
     if not isinstance(routed_out, torch.Tensor) or routed_out.ndim != 2 or routed_out.numel() == 0:
         raise ValueError("routed_out must have nonempty packed shape [N,C]")
@@ -416,7 +447,6 @@ def infer_cmix_deepembed_rosa_forward_varlen(
         _check_moe_tensor("s1", s1, routed_out, (channels, rank))
         _check_moe_tensor("s2", s2, routed_out, (rank, channels))
         _check_moe_tensor("s0", s0, routed_out, (channels,))
-        deepembed = (normed, input_ids, s_emb.view(-1, rank, rank), s1, s2, s0)
     if any(t is not None for t in rosa):
         if not all(isinstance(t, torch.Tensor) for t in rosa):
             raise ValueError("ROSA requires rosa_tokens, rosa_emb, and rosa_proj together")
@@ -427,7 +457,7 @@ def infer_cmix_deepembed_rosa_forward_varlen(
         _check_moe_tensor("rosa_proj", rosa_proj, routed_out, (channels, rosa_emb.shape[1]))
     if shared_out is None and normed is None and rosa_tokens is None and residual is None:
         return routed_out.clone()
-    return moe_epilogue(routed_out, shared_out, deepembed, rosa, residual)
+    return deepembed_rosa(routed_out, shared_out, *deepembed, *rosa, residual)
 
 
 class _CmixRosaState:
@@ -704,6 +734,7 @@ __all__ = [
     "pretrain_cmix_bf16",
     "pretrain_cmix_deepembed_rosa_bf16",
     "pretrain_cmix_rosa_forward",
+    "pretrain_cmix_router_bf16",
     "pretrain_cmix_shared_experts_bf16",
     "pretrain_cmix_tokenshift_bf16",
 ]
