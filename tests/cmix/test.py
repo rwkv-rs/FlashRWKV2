@@ -898,6 +898,87 @@ def test_cmix_moe_prep_reference_and_packed_decode_parity(channels, experts, top
             assert torch.equal(actual, expected)
 
 
+@pytest.mark.cuda_graph
+@pytest.mark.parametrize(
+    ("block_size", "top_k", "rank"),
+    ((16, 8, 16), (32, 1, 16), (64, 8, 8), (128, 1, 32), (32, 8, 64)),
+)
+def test_infer_cmix_routed_lora_bf16(block_size, top_k, rank):
+    from flashrwkv2 import infer_cmix_routed_lora_bf16
+
+    torch.manual_seed(20261229 + rank)
+    rows, experts, scaling = 37, top_k + 2, 0.37
+    up = top_k > 1
+    k, n = (2560, 768) if up else (768, 2560)
+    x = _leaf((rows, k), 0.5)
+    a, b = _bf16((experts, rank, k), 0.05), _bf16((experts, n, rank), 0.2)
+    slots = rows * top_k
+    base = torch.randn(slots, n, device="cuda")
+    capacity = slots + experts * (block_size - 1)
+    sorted_slots = torch.full((capacity,), slots, device="cuda", dtype=torch.int32)
+    block_expert = sorted_slots.new_full(((capacity + block_size - 1) // block_size,), -1)
+    num_post_pad = sorted_slots.new_empty(1)
+
+    def mma(inputs, weight):
+        # Keep cuBLASLt on dense MMA tiles. Skinny GEMMs can reduce K
+        # in parallel within a CTA even when split-K is disabled.
+        m, k = inputs.shape
+        n = weight.shape[0]
+        left = torch.nn.functional.pad(inputs, (0, -k % 16, 0, -m % 512))
+        right = torch.nn.functional.pad(weight, (0, -k % 16, 0, -n % 512))
+        return torch.mm(left, right.t(), out_dtype=torch.float32)[:m, :n]
+
+    @torch.no_grad()
+    def route_and_reference(active):
+        # Slot s selects expert s % active. Leave the unused capacity stale on replay.
+        expected = torch.empty_like(base, dtype=torch.bfloat16)
+        offset = 0
+        for expert in range(active):
+            ids = torch.arange(expert, slots, active, device="cuda")
+            end = offset + len(ids)
+            padded = (end + block_size - 1) // block_size * block_size
+            sorted_slots[offset:end] = ids
+            sorted_slots[end:padded] = slots
+            block_expert[offset // block_size:padded // block_size] = expert
+            offset = padded
+            h = mma(x[ids // top_k], a[expert]).bfloat16()
+            delta = mma(h, b[expert]) * scaling
+            y = (base[ids] + delta).bfloat16()
+            expected[ids] = y.float().relu().square().bfloat16() if up else y
+        num_post_pad.fill_(offset)
+        return expected
+
+    def run():
+        return infer_cmix_routed_lora_bf16(
+            x, base, a, b, sorted_slots, block_expert, num_post_pad,
+            block_size=block_size, top_k=top_k, scaling=scaling, relu_squared=up,
+        )
+
+    matmul = torch.backends.cuda.matmul
+    backend = torch.backends.cuda.preferred_blas_library()
+    previous = (
+        matmul.allow_bf16_reduced_precision_reduction,
+        matmul.allow_bf16_reduced_precision_reduction_split_k,
+    )
+    try:
+        torch.backends.cuda.preferred_blas_library("cublaslt")
+        matmul.allow_bf16_reduced_precision_reduction = (False, False)
+        expected = route_and_reference(top_k)
+        actual = run()
+        assert actual.dtype == torch.bfloat16 and not actual.requires_grad
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run()
+        expected = route_and_reference(experts)
+        graph.replay()
+        assert torch.equal(captured.view(torch.int16), expected.view(torch.int16))
+    finally:
+        matmul.allow_bf16_reduced_precision_reduction = previous
+        torch.backends.cuda.preferred_blas_library(backend)
+
+
 @pytest.mark.parametrize(("normalize", "loss"), ((True, "weights"), (False, "both"), (True, "logits")))
 def test_pretrain_cmix_router_fp32_and_vjp(monkeypatch, normalize, loss):
     from flashrwkv2.cmix import pretrain_cmix_router_bf16

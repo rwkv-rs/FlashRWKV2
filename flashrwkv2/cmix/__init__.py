@@ -252,6 +252,56 @@ def _check_moe_tensor(name, tensor, anchor, shape, dtypes=(torch.bfloat16,)):
         raise ValueError(f"{name} must be 4-byte aligned")
 
 
+@torch.no_grad()
+def infer_cmix_routed_lora_bf16(
+    x: torch.Tensor,
+    base: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    sorted_slots: torch.Tensor,
+    block_expert: torch.Tensor,
+    num_post_pad: torch.Tensor,
+    *,
+    block_size: int,
+    top_k: int,
+    scaling: float,
+    relu_squared: bool,
+) -> torch.Tensor:
+    """Add routed BF16 LoRA to scaled FP32 expert outputs in original slot order.
+
+    FlashInfer's padded permutation groups slots by expert. Each slot selects
+    x[slot // top_k]. Optional ReLU² consumes the BF16-rounded sum.
+    """
+    from .tilelang import routed_lora
+
+    if not isinstance(block_size, int) or block_size not in (16, 32, 64, 128):
+        raise ValueError("block_size must be 16, 32, 64 or 128")
+    if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k < 1:
+        raise ValueError("top_k must be a positive integer")
+    if not isinstance(scaling, (float, int)) or not math.isfinite(scaling) or abs(scaling) > torch.finfo(torch.float32).max:
+        raise ValueError("scaling must be a finite FP32 scalar")
+    if not isinstance(relu_squared, bool):
+        raise ValueError("relu_squared must be a bool")
+    if x.ndim != 2 or base.ndim != 2 or a.ndim != 3 or a.numel() == 0 or base.shape[1] == 0:
+        raise ValueError("routed LoRA requires x [T,K], base [T*top_k,N] and a [E,R,K] with positive E,R,K,N")
+    rows, channels = x.shape
+    experts, rank, _ = a.shape
+    slots, outputs = rows * top_k, base.shape[1]
+    capacity = sorted_slots.numel()
+    if capacity < slots:
+        raise ValueError("sorted_slots capacity must cover T*top_k slots")
+    _check_moe_tensor("x", x, x, (rows, channels))
+    _check_moe_tensor("base", base, x, (slots, outputs), (torch.float32,))
+    _check_moe_tensor("a", a, x, (experts, rank, channels))
+    _check_moe_tensor("b", b, x, (experts, outputs, rank))
+    _check_moe_tensor("sorted_slots", sorted_slots, x, (capacity,), (torch.int32,))
+    _check_moe_tensor("block_expert", block_expert, x, ((capacity + block_size - 1) // block_size,), (torch.int32,))
+    _check_moe_tensor("num_post_pad", num_post_pad, x, (1,), (torch.int32,))
+    if not slots:
+        return x.new_empty((0, outputs))
+    return routed_lora(x, base, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, float(scaling), relu_squared)
+
+
 def _check_router(x, weight, bias, top_k, routed_scale, normalize, *, training):
     if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
         raise ValueError("router_weight must have shape [E,C]")
@@ -735,6 +785,7 @@ __all__ = [
     "infer_cmix_forward_varlen",
     "infer_cmix_postnorm_tokenshift_forward_varlen",
     "infer_cmix_rosa_forward_varlen",
+    "infer_cmix_routed_lora_bf16",
     "prepare_cmix_rosa_state",
     "pretrain_cmix_bf16",
     "pretrain_cmix_deepembed_rosa_bf16",

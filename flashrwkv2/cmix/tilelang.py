@@ -383,6 +383,98 @@ _WEIGHT_COPY_ROWS = 256
 _ROSA_WEIGHT_COPY_ROWS = 128
 
 
+@tilelang.jit(pass_configs=_PASSES)
+def _routed_lora_a(channels, rank, block_size, top_k):
+    rows, experts, capacity, blocks = T.dynamic("rows, experts, capacity, blocks")
+    bm, br, bk = min(block_size, 32), min(64, max(16, tilelang.next_power_of_2(rank))), _MMA_K
+    tiles = T.ceildiv(rank, br)
+    threads = 32 * min(4, (bm // 16) * (br // 16))
+
+    @T.prim_func
+    def kernel(
+        X: T.Tensor((rows, channels), T.bfloat16),
+        A: T.Tensor((experts, rank, channels), T.bfloat16),
+        Slots: T.Tensor((capacity,), T.int32),
+        Expert: T.Tensor((blocks,), T.int32),
+        Count: T.Tensor((1,), T.int32),
+        H: T.Tensor((capacity, rank), T.bfloat16),
+    ):
+        with T.Kernel(T.ceildiv(capacity, bm) * tiles, threads=threads) as tile:
+            start, r = tile // tiles * bm, tile % tiles * br
+            if start < Count[0]:
+                e = Expert[start // block_size]
+                xs = T.alloc_shared((bm, bk), T.bfloat16)
+                weights = T.alloc_shared((br, bk), T.bfloat16)
+                acc = T.alloc_fragment((bm, br), T.float32)
+                T.clear(acc)
+                for k in T.Pipelined(T.ceildiv(channels, bk), num_stages=2):
+                    for i, j in T.Parallel(bm, bk):
+                        m, col = start + i, k * bk + j
+                        slot = T.if_then_else(m < Count[0], Slots[m], rows * top_k)
+                        xs[i, j] = T.if_then_else(
+                            slot < rows * top_k and col < channels, X[slot // top_k, col], T.bfloat16(0)
+                        )
+                    T.copy(A[e, r:r + br, k * bk:(k + 1) * bk], weights)
+                    T.gemm(xs, weights, acc, transpose_B=True)
+                T.copy(acc, H[start, r])
+
+    return kernel
+
+
+@tilelang.jit(pass_configs=_PASSES)
+def _routed_lora_b(outputs, rank, block_size, relu_squared):
+    slots, experts, capacity, blocks = T.dynamic("slots, experts, capacity, blocks")
+    bm, bn, br = min(block_size, 32), 64, 16 if rank <= 16 else _MMA_K
+    tiles = T.ceildiv(outputs, bn)
+
+    @T.prim_func
+    def kernel(
+        H: T.Tensor((capacity, rank), T.bfloat16),
+        B: T.Tensor((experts, outputs, rank), T.bfloat16),
+        Base: T.Tensor((slots, outputs), T.float32),
+        Slots: T.Tensor((capacity,), T.int32),
+        Expert: T.Tensor((blocks,), T.int32),
+        Count: T.Tensor((1,), T.int32),
+        Scale: T.float32,
+        Y: T.Tensor((slots, outputs), T.bfloat16),
+    ):
+        with T.Kernel(T.ceildiv(capacity, bm) * tiles, threads=128) as tile:
+            start, n = tile // tiles * bm, tile % tiles * bn
+            if start < Count[0]:
+                e = Expert[start // block_size]
+                hs = T.alloc_shared((bm, br), T.bfloat16)
+                weights = T.alloc_shared((bn, br), T.bfloat16)
+                acc = T.alloc_fragment((bm, bn), T.float32)
+                T.clear(acc)
+                for r in T.serial(T.ceildiv(rank, br)):
+                    T.copy(H[start, r * br], hs)
+                    T.copy(B[e, n:n + bn, r * br:(r + 1) * br], weights)
+                    T.gemm(hs, weights, acc, transpose_B=True, policy=T.GemmWarpPolicy.FullCol)
+                for i, j in T.Parallel(bm, bn):
+                    m, col = start + i, n + j
+                    slot = T.if_then_else(m < Count[0], Slots[m], slots)
+                    if slot < slots and col < outputs:
+                        delta = T.ieee_mul(acc[i, j], Scale)
+                        y = T.cast(T.ieee_add(Base[slot, col], delta), T.bfloat16)
+                        if relu_squared:
+                            positive = T.max(T.cast(y, T.float32), 0.0)
+                            Y[slot, col] = T.cast(positive * positive, T.bfloat16)
+                        else:
+                            Y[slot, col] = y
+
+    return kernel
+
+
+def routed_lora(x, base, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, scaling, relu_squared):
+    rank = a.shape[1]
+    h = x.new_empty((sorted_slots.numel(), rank))
+    out = x.new_empty(base.shape)
+    metadata = sorted_slots, block_expert, num_post_pad
+    _routed_lora_a(x.shape[1], rank, block_size, top_k)(x, a, *metadata, h)
+    _routed_lora_b(base.shape[1], rank, block_size, relu_squared)(h, b, base, *metadata, scaling, out)
+    return out
+
+
 def _scale_grad(routed, shared, dy, has_shared, row, col):
     base = T.cast(routed[row, col], T.float32)
     if has_shared:
