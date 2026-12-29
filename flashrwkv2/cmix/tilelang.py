@@ -246,7 +246,9 @@ def moe_router(flat, weight, bias, top_k, routed_scale, normalize, status=None):
     if rows <= 16:
         config = (min(tilelang.next_power_of_2(rows), 4), 1, 1, 1)
     else:
-        config = (8, 10, 2, 2) if rows < 256 else (8, 8, 4, 2)
+        # With 224 experts, 20 columns per CTA give 12 tiles per row
+        # group, avoiding a partial wave at graph capacities 128 and 256.
+        config = (8, 10 if rows <= 1024 else 8, 2 if rows < 256 else 4, 2)
         flat, weight = _aligned(flat), _aligned(weight)
     use_status = status is not None
     if not use_status:
