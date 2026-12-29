@@ -133,6 +133,28 @@ def test_pretrain_cmix_shared_experts_batch_invariance_and_gradients():
     assert torch.equal(torch.autograd.grad(frozen, mixed, dy)[0], grads[0])
 
 
+def test_pretrain_cmix_shared_experts_matches_dense_projection():
+    from flashrwkv2.cmix import _project
+
+    torch.manual_seed(1204)
+    mixed = _leaf((512, 4096))
+    up, down = _leaf((2048, 4096), 0.02), _leaf((4096, 2048), 0.02)
+    with torch.no_grad():
+        first = pretrain_cmix_shared_experts_bf16(mixed[:1], up, down)
+    compiled = torch.compile(pretrain_cmix_shared_experts_bf16, fullgraph=True)
+    for rows in (512, 449):
+        leaves = (mixed[:rows], up, down)
+        expected = _project(*leaves, ((None, None, 1.0, False),) * 2)
+        dy = torch.randn_like(expected)
+        ref_grads = torch.autograd.grad(expected, leaves, dy)
+        for call in (pretrain_cmix_shared_experts_bf16, compiled):
+            actual = call(*leaves)
+            assert torch.equal(actual[:1].view(torch.int16), first.view(torch.int16))
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+            for grad, ref in zip(torch.autograd.grad(actual, leaves, dy), ref_grads, strict=True):
+                assert torch.equal(grad.view(torch.int16), ref.view(torch.int16))
+
+
 def _infer_cmix_inputs(rows, channels, features, num_slots):
     return (
         _bf16((rows, channels), 0.02),

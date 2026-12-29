@@ -260,11 +260,15 @@ def _fixed_projection_config(x, weight):
     return None
 
 
-def _large_dense(x, weight):
+def _large_dense(x, weight, shared_ffn=False):
+    device = device_class(x.device)[1:]
     return (
-        128 <= x.shape[0] <= 512
+        x.shape[0] <= 512
         and min(weight.shape) >= 2048
-        and device_class(x.device)[1:] == (12, 0, 188)
+        and (
+            (device == (12, 0, 188) and x.shape[0] >= 128)
+            or (shared_ffn and device == (12, 1, 48) and x.shape[0] >= 64 and weight.is_contiguous())
+        )
         and sys.platform == "linux"
         and torch.version.cuda.startswith("13.")
         and weight.stride() in ((weight.shape[1], 1), (1, weight.shape[0]))
@@ -376,7 +380,7 @@ def _lt_linear(x, weight):
         return y
 
 
-def _forward(x, weight, bias, output_dtype, config=None, *, dynamic_k=False):
+def _forward(x, weight, bias, output_dtype, config=None, *, dynamic_k=False, shared_ffn=False):
     x, weight = _aligned(x), _aligned(weight)
     bias = None if bias is None else _aligned(bias)
     info = device_class(x.device)
@@ -390,7 +394,7 @@ def _forward(x, weight, bias, output_dtype, config=None, *, dynamic_k=False):
             not dynamic_k
             and bias is None
             and output_dtype == torch.bfloat16
-            and _large_dense(x, weight)
+            and _large_dense(x, weight, shared_ffn)
             and selection_key not in _TUNED_CONFIGS
         ):
             return _lt_linear(x, weight)
@@ -467,10 +471,10 @@ def linear_input_vjp(dy, weight, *, weight_fp32: torch.Tensor | None = None):
 
 class _Linear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, bias, output_dtype):
+    def forward(ctx, x, weight, bias, output_dtype, shared_ffn):
         ctx.save_for_backward(x, weight)
         ctx.bias_dtype = None if bias is None else bias.dtype
-        return _forward(x, weight, bias, output_dtype)
+        return _forward(x, weight, bias, output_dtype, shared_ffn=shared_ffn)
 
     @staticmethod
     @once_differentiable
@@ -488,24 +492,24 @@ class _Linear(torch.autograd.Function):
                 dw = linear_weight_vjp_fp32(dy, x).to(weight.dtype)
         if ctx.needs_input_grad[2]:
             db = dy.float().sum(dim=0).to(ctx.bias_dtype)
-        return dx, dw, db, None
+        return dx, dw, db, None, None
 
 
 @torch.library.custom_op("flashrwkv2::_linear_forward", mutates_args=())
 def _compiled_linear(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None,
-    output_dtype: torch.dtype,
+    output_dtype: torch.dtype, shared_ffn: bool,
 ) -> torch.Tensor:
-    return _forward(x, weight, bias, output_dtype)
+    return _forward(x, weight, bias, output_dtype, shared_ffn=shared_ffn)
 
 
 @_compiled_linear.register_fake
-def _compiled_linear_fake(x, weight, bias, output_dtype):
+def _compiled_linear_fake(x, weight, bias, output_dtype, shared_ffn):
     return x.new_empty((x.shape[0], weight.shape[0]), dtype=output_dtype)
 
 
 def _compiled_linear_context(ctx, inputs, output):
-    x, weight, bias, _ = inputs
+    x, weight, bias, _, _ = inputs
     ctx.save_for_backward(x, weight)
     ctx.bias_dtype = None if bias is None else bias.dtype
 
@@ -532,7 +536,7 @@ def _compiled_linear_vjp_fake(dy, x, weight, bias_dtype, needed):
 
 def _compiled_linear_backward(ctx, dy):
     return (*_compiled_linear_vjp(dy, *ctx.saved_tensors, ctx.bias_dtype,
-                                 list(ctx.needs_input_grad[:3])), None)
+                                 list(ctx.needs_input_grad[:3])), None, None)
 
 
 _compiled_linear.register_autograd(_compiled_linear_backward, setup_context=_compiled_linear_context)
@@ -767,7 +771,7 @@ def linear(x, weight, bias=None, output_dtype=None):
     return _linear(x, weight, bias, output_dtype)
 
 
-def _linear(x, weight, bias=None, output_dtype=None):
+def _linear(x, weight, bias=None, output_dtype=None, *, shared_ffn=False):
     output_dtype = torch.bfloat16 if output_dtype is None else output_dtype
     operation = _compiled_linear if torch.compiler.is_compiling() else _Linear.apply
     result = operation(
@@ -775,6 +779,7 @@ def _linear(x, weight, bias=None, output_dtype=None):
         weight,
         None if bias is None else bias.contiguous(),
         output_dtype,
+        shared_ffn,
     )
     return result.reshape(*x.shape[:-1], weight.shape[0])
 

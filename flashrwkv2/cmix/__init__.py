@@ -29,13 +29,18 @@ def _check_projection(x, key_weight, value_weight, adapters):
     )
 
 
-def _project(mixed, key_weight, value_weight, adapters):
+def _project(mixed, key_weight, value_weight, adapters, *, shared_ffn=False):
     from .._internal.elementwise import activation
-    from .._internal.linear import adapter_linear
+    from .._internal.linear import _linear, adapter_linear
+
+    def project(x, weight, adapter):
+        if shared_ffn:
+            return _linear(x, weight, shared_ffn=True)
+        return adapter_linear(x, weight, *adapter, _validated=True)
 
     key_adapter, value_adapter = adapters
-    features = adapter_linear(mixed, key_weight, *key_adapter, _validated=True)
-    return adapter_linear(activation(features, "relu2"), value_weight, *value_adapter, _validated=True)
+    features = project(mixed, key_weight, key_adapter)
+    return project(activation(features, "relu2"), value_weight, value_adapter)
 
 
 def infer_cmix_forward_varlen(
@@ -150,7 +155,7 @@ def pretrain_cmix_shared_experts_bf16(
     if not mixed.is_cuda or mixed.dtype != torch.bfloat16:
         raise ValueError("CMix shared experts require CUDA bfloat16 mixed input")
     adapters = _check_projection(mixed, up_weight, down_weight, adapters=((None, None, 1.0, False),) * 2)
-    return _project(mixed, up_weight, down_weight, adapters)
+    return _project(mixed, up_weight, down_weight, adapters, shared_ffn=up_weight.shape == (2048, 4096))
 
 
 def pretrain_cmix_tokenshift_bf16(
