@@ -335,10 +335,11 @@ def infer_cmix_routed_lora_nvfp4(
         x, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, scaling, relu_squared,
     )
     experts, _, channels = a.shape
-    if block_size not in (16, 32) or outputs % 128 or channels % 64:
-        raise ValueError("NVFP4 requires block_size 16 or 32, N divisible by 128 and K divisible by 64")
+    if block_size not in (16, 32) or outputs % 64 or channels % 64:
+        raise ValueError("NVFP4 requires block_size 16 or 32 and N and K divisible by 64")
     _check_moe_tensor("weight", weight, x, (experts, outputs, channels // 2), (torch.uint8,))
-    _check_moe_tensor("weight_scale", weight_scale, x, (experts, outputs // 128, channels // 64, 32, 16), (torch.float8_e4m3fn,))
+    scale_shape = (experts, (outputs + 127) // 128, channels // 64, 32, 16)
+    _check_moe_tensor("weight_scale", weight_scale, x, scale_shape, (torch.float8_e4m3fn,))
     _check_moe_tensor("weight_global_scale", weight_global_scale, x, (experts,), (torch.float32,))
     if not slots:
         return x.new_empty((0, outputs))

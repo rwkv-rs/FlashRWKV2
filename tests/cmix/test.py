@@ -903,18 +903,18 @@ def test_cmix_moe_prep_reference_and_packed_decode_parity(channels, experts, top
     ("block_size", "top_k", "rank", "nvfp4_shape"),
     (
         (16, 8, 16, None), (32, 1, 16, None), (64, 8, 8, None), (128, 1, 32, None), (32, 8, 64, None),
-        pytest.param(16, 4, 16, (4096, 512), id="nvfp4-up"),
-        pytest.param(32, 1, 16, (512, 4096), id="nvfp4-down"),
-        pytest.param(16, 4, 17, (192, 256), id="nvfp4-offset", marks=pytest.mark.memcheck),
+        pytest.param(16, 4, 16, (53, 4096, 512), id="nvfp4-up"),
+        pytest.param(32, 1, 16, (53, 512, 4096), id="nvfp4-down"),
+        pytest.param(16, 4, 17, (4, 192, 192), id="nvfp4-offset", marks=pytest.mark.memcheck),
     ),
 )
 def test_infer_cmix_routed_lora(block_size, top_k, rank, nvfp4_shape):
     from flashrwkv2 import infer_cmix_routed_lora_bf16, infer_cmix_routed_lora_nvfp4
 
     torch.manual_seed(20261229 + rank)
-    rows, experts, scaling = 53, top_k + 2, 0.37
+    experts, scaling = top_k + 2, 0.37
     up = top_k > 1
-    k, n = nvfp4_shape or ((2560, 768) if up else (768, 2560))
+    rows, k, n = nvfp4_shape or ((53, 2560, 768) if up else (53, 768, 2560))
     x = _leaf((rows, k), 0.5)
     a, b = _bf16((experts, rank, k), 0.05), _bf16((experts, n, rank), 0.2)
     slots = rows * top_k
@@ -922,8 +922,9 @@ def test_infer_cmix_routed_lora(block_size, top_k, rank, nvfp4_shape):
         codes = torch.randint(16, (experts, n, k), device="cuda", dtype=torch.uint8)
         weight = codes[..., ::2] | (codes[..., 1::2] << 4)
         scales = torch.rand(experts, n, k // 16, device="cuda").to(torch.float8_e4m3fn)
-        swizzled = scales.view(experts, n // 128, 4, 32, k // 64, 4).permute(0, 1, 4, 3, 2, 5)
-        swizzled = swizzled.reshape(experts, n // 128, k // 64, 32, 16)
+        padded = torch.nn.functional.pad(scales, (0, 0, 0, -n % 128))
+        swizzled = padded.view(experts, -1, 4, 32, k // 64, 4).permute(0, 1, 4, 3, 2, 5)
+        swizzled = swizzled.reshape(experts, -1, k // 64, 32, 16)
         global_scale = torch.rand(experts, device="cuda") / k**0.5
         values = torch.tensor([0., 0.5, 1., 1.5, 2., 3., 4., 6.], device="cuda")
         lut = torch.cat((values, -values))

@@ -599,12 +599,12 @@ infer_cmix_routed_lora_nvfp4(
 ) -> torch.Tensor
 ```
 
-Computes the base projection directly from packed NVFP4 weights. Use the same inputs, routing, BF16 output order, activation and graph capture conventions as [routed expert LoRA](#infer_cmix_routed_lora_bf16), with `block_size` 16 or 32, `N` divisible by 128 and `K` divisible by 64. Three contiguous CUDA tensors on the same device as `x` replace `base`.
+Computes the base projection directly from packed NVFP4 weights. Use the same inputs, routing, BF16 output order, activation and graph capture conventions as [routed expert LoRA](#infer_cmix_routed_lora_bf16), with `block_size` 16 or 32 and both `N` and `K` divisible by 64. Three contiguous CUDA tensors on the same device as `x` replace `base`.
 
 | Argument | Shape and dtype | Details |
 | --- | --- | --- |
 | `weight` | uint8 `[E, N, K // 2]` | Two E2M1 codes per byte, even K in the low nibble. |
-| `weight_scale` | FP8 E4M3FN `[E, N // 128, K // 64, 32, 16]` | FlashInfer 128×4 swizzle, one scale per 16 weights. |
+| `weight_scale` | FP8 E4M3FN `[E, ceil(N / 128), K // 64, 32, 16]` | One scale per 16 weights. Pad the scale rows to a multiple of 128 before the FlashInfer 128×4 swizzle. Keep `weight` and `b` at exactly `N` rows. |
 | `weight_global_scale` | FP32 `[E]` | Per-expert multiplier applied after the K reduction. |
 
 For expert `e`, row `n` and column `k`, the BF16 MMA weight is `bf16(E2M1(code) * weight_scale[e, n // 128, k // 64, n % 32, (n % 128 // 32) * 4 + k // 16 % 4])`. The first kernel computes the same BF16 `h` as above. The second decodes one weight tile at a time, accumulates the base and LoRA B projections in FP32 registers without split-K, and rounds `base_acc * weight_global_scale[e] + delta_acc * scaling` to BF16 before optional ReLU². It needs no FP32 base output buffer.

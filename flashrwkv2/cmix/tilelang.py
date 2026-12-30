@@ -481,16 +481,19 @@ def _routed_lora_b(outputs, rank, block_size, relu_squared):
 
 
 @tilelang.jit(pass_configs=_PASSES)
-def _routed_lora_nvfp4(channels, outputs, rank, block_size, top_k, relu_squared):
+def _routed_lora_nvfp4(channels, outputs, rank, block_size, top_k, relu_squared, small):
     rows, slots, experts, capacity, blocks = T.dynamic("rows, slots, experts, capacity, blocks")
-    bm, bn, bk = block_size, 128, 128 if channels % 128 == 0 else 64
+    bm = block_size
+    bn = 32 if small else (64 if outputs % 128 else 128)
+    bk = 128 if channels % 128 == 0 else 64
+    threads = 128 if small else 256
     tiles = outputs // bn
 
     @T.prim_func
     def kernel(
         X: T.Tensor((rows, channels), T.bfloat16),
         W: T.Tensor((experts, outputs, channels // 2), T.uint8),
-        S: T.Tensor((experts, outputs // 128, channels // 64, 32, 16), T.float8_e4m3fn),
+        S: T.Tensor((experts, T.ceildiv(outputs, 128), channels // 64, 32, 16), T.float8_e4m3fn),
         Global: T.Tensor((experts,), T.float32),
         H: T.Tensor((capacity, rank), T.bfloat16),
         B: T.Tensor((experts, outputs, rank), T.bfloat16),
@@ -500,7 +503,7 @@ def _routed_lora_nvfp4(channels, outputs, rank, block_size, top_k, relu_squared)
         Scale: T.float32,
         Y: T.Tensor((slots, outputs), T.bfloat16),
     ):
-        with T.Kernel(T.min(T.ceildiv(capacity, bm), slots) * tiles, threads=256) as tile:
+        with T.Kernel(T.min(T.ceildiv(capacity, bm), slots) * tiles, threads=threads) as tile:
             start, n = tile // tiles * bm, tile % tiles * bn
             if start < Count[0]:
                 e = T.alloc_var(T.int32, init=Expert[start // bm])
@@ -521,7 +524,7 @@ def _routed_lora_nvfp4(channels, outputs, rank, block_size, top_k, relu_squared)
                         xs[i, j] = T.if_then_else(slot < slots, X[slot // top_k, k * bk + j], T.bfloat16(0))
                     # FlashInfer swizzles four consecutive K groups for each of four rows spaced 32 apart.
                     for i, j in T.Parallel(bn, bk):
-                        sf = scales[j // 64, i % 32, i // 32 * 4 + j // 16 % 4]
+                        sf = scales[j // 64, i % 32, (n + i) % 128 // 32 * 4 + j // 16 % 4]
                         weights[i, j] = T.cast(packed[i, j], T.bfloat16) * T.cast(sf, T.bfloat16)
                     T.gemm(xs, weights, base, transpose_B=True, policy=T.GemmWarpPolicy.FullCol)
                 _routed_lora_output(H, B, base, Slots, Count, Scale, Y, start, n, e, bm, bn, rank, relu_squared, Global[e])
@@ -542,7 +545,8 @@ def routed_lora(
     if weight_scale is None:
         _routed_lora_b(outputs, rank, block_size, relu_squared)(h, _aligned(b), _aligned(base), *metadata, scaling, out)
     else:
-        _routed_lora_nvfp4(x.shape[1], outputs, rank, block_size, top_k, relu_squared)(
+        small = x.shape[0] * top_k <= 16
+        _routed_lora_nvfp4(x.shape[1], outputs, rank, block_size, top_k, relu_squared, small)(
             x, _aligned(base), _aligned(weight_scale), weight_global_scale, h, _aligned(b), *metadata, scaling, out,
         )
     return out
