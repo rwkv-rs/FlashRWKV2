@@ -545,7 +545,7 @@ def routed_lora(
     if weight_scale is None:
         _routed_lora_b(outputs, rank, block_size, relu_squared)(h, _aligned(b), _aligned(base), *metadata, scaling, out)
     else:
-        small = x.shape[0] * top_k <= 16
+        small = x.shape[0] * top_k <= 128
         _routed_lora_nvfp4(x.shape[1], outputs, rank, block_size, top_k, relu_squared, small)(
             x, _aligned(base), _aligned(weight_scale), weight_global_scale, h, _aligned(b), *metadata, scaling, out,
         )

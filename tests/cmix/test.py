@@ -906,6 +906,7 @@ def test_cmix_moe_prep_reference_and_packed_decode_parity(channels, experts, top
         pytest.param(16, 4, 16, (53, 4096, 512), id="nvfp4-up"),
         pytest.param(32, 1, 16, (53, 512, 4096), id="nvfp4-down"),
         pytest.param(16, 4, 17, (4, 192, 192), id="nvfp4-offset", marks=pytest.mark.memcheck),
+        pytest.param(16, 4, 17, (33, 192, 192), id="nvfp4-wide-offset"),
     ),
 )
 def test_infer_cmix_routed_lora(block_size, top_k, rank, nvfp4_shape):
