@@ -562,7 +562,7 @@ Returns `(res_out, normed, flat, topk_weights, topk_indices, flat_fp8, flat_scal
 
 With a live ticket, inactive rows carry NaNs in the BF16 outputs, zero routing weights, and expert index `0`. When FP8 output is enabled, inactive rows carry zero E4M3 values and a finite positive scale of `1e-12 / 448`. An invalid live ticket applies the same padding to all rows. Only valid active rows update the state pool and the optional `save_normalized` buffer.
 
-### cmix_grouped_nvfp4_layout / cmix_grouped_nvfp4_mm / cmix_grouped_nvfp4_down
+### cmix_grouped_nvfp4_layout / cmix_grouped_nvfp4_mm / cmix_grouped_lora_down
 
 Compute the layout once per routing decision from sorted expert IDs and int32 group offsets.
 For inference pass the unsorted token-major IDs and the number of experts.
@@ -575,11 +575,13 @@ The frozen projection uses FlashInfer per-token NVFP4 quantization and a packed 
 E4M3 block scales and FP32 per-expert scales. Set top_k for the up projection to reuse a token's
 codes across its slots. The learner uses a transposed bank for the input gradient.
 
-For the down projection pass the adapted FP32 squared ReLU activation and the frozen up
-projection before ReLU. The frozen activation uses native W4A4. The same packed tile supplies
-the weights for the change in activation, represented by two BF16 components. The LoRA rank
-projection stays in FP32 and its expansion uses the same two-component representation.
-Accumulate both changes in FP32 before adding them to the frozen output.
+Pass the up epilogue's `(frozen, split, rescale)` tuple to `cmix_grouped_lora_down`.
+The epilogue computes the change in squared ReLU before rounding the frozen activation.
+It scales the change by a power of two per routed row and splits it into two FP16 components.
+The down kernel reuses each packed weight tile for the frozen projection and both components.
+The frozen projection uses W4A4 for NVFP4 or W8A16 for FP8. The LoRA factors and rank
+projection stay in FP32. The kernel accumulates the activation change and LoRA expansion
+in FP32 before adding them to the frozen output.
 
 ### `infer_cmix_routed_lora_bf16`
 
