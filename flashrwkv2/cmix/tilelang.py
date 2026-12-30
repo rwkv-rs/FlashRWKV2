@@ -12,11 +12,112 @@ from .._internal.linear import _forward as _linear_forward
 from ..post_norm.tilelang import _normalize, _row_layout
 
 
+@tilelang.jit(out_idx=[4, 5, 6])
+def _nvfp4_layout(id_dtype: str, permute: bool):
+    rows, offsets = T.dynamic("rows, offsets")
+
+    @T.prim_func
+    def layout(
+        Id: T.Tensor((rows,), id_dtype),
+        Indptr: T.Tensor((offsets,), T.int32),
+        Padded: T.Tensor((offsets,), T.int32),
+        Order: T.Tensor((rows if permute else 0,), T.int64),
+        Row: T.Tensor((rows,), T.int32),
+        Scale: T.Tensor((rows,), T.int32),
+        Pair: T.Tensor((rows,), T.int32),
+    ):
+        with T.Kernel(T.ceildiv(rows, 128), threads=128) as block:
+            for j in T.Parallel(128):
+                i = block * 128 + j
+                if i < rows:
+                    e = T.cast(Id[i], T.int32)
+                    local = i - Indptr[e]
+                    start = Padded[e]
+                    slot = T.cast(Order[i], T.int32) if permute else i
+                    Row[slot] = start + local
+                    Scale[slot] = ((start + e * 127) // 128) * 128 + local
+                    Pair[slot] = ((2 * start + e * 127) // 128) * 128 + 2 * local
+
+    return layout
+
+
+@tilelang.jit
+def _pack_nvfp4_rows(width: int, top_k: int, pair: int):
+    rows, capacity, scale_capacity, tokens = T.dynamic("rows, capacity, scale_capacity, tokens")
+
+    @T.prim_func
+    def pack(
+        Codes: T.Tensor((tokens, width * 8), T.uint8),
+        Scales: T.Tensor((tokens, width), T.uint8),
+        Row: T.Tensor((rows,), T.int32),
+        ScaleRow: T.Tensor((rows,), T.int32),
+        A: T.Tensor((capacity, width * 8), T.uint8),
+        SF: T.Tensor((scale_capacity * width,), T.uint8),
+    ):
+        with T.Kernel(rows * pair, threads=128) as slot:
+            row, part = slot // pair, slot % pair
+            # CUTLASS SM12x stores 128 rows x 4 scale bytes per tile.
+            for col in T.Parallel(width):
+                m = ScaleRow[row] + part
+                idx = (m // 128) * (128 * width) + (col // 4) * 512 + (m % 32) * 16 + (m % 128 // 32) * 4 + col % 4
+                SF[idx] = Scales[slot // top_k, col]
+            for k in T.Parallel(width * 8):
+                A[Row[row] * pair + part, k] = Codes[slot // top_k, k]
+
+    return pack
+
+
+@tilelang.jit(out_idx=[2])
+def _split_nvfp4_rows(channels: int):
+    rows = T.dynamic("rows")
+
+    @T.prim_func
+    def split(
+        X: T.Tensor((rows, channels), T.float32),
+        Base: T.Tensor((rows, channels), T.float32),
+        Out: T.Tensor((rows * 2, channels), T.bfloat16),
+    ):
+        with T.Kernel(rows, threads=128) as row:
+            for k in T.Parallel(channels):
+                positive = T.max(Base[row, k], T.float32(0))
+                activated = T.ieee_mul(positive, positive)
+                Out[row * 2, k] = activated
+                Out[row * 2 + 1, k] = T.ieee_add(X[row, k], -activated)
+
+    return split
+
+
+@tilelang.jit(out_idx=[4], compile_flags=["--fmad=false"])
+def _unpack_nvfp4_rows(channels: int, top_k: int, pair: int, add_adapter: bool):
+    rows, capacity, tokens = T.dynamic("rows, capacity, tokens")
+
+    @T.prim_func
+    def unpack(
+        Y: T.Tensor((capacity, channels), T.bfloat16),
+        Scale: T.Tensor((tokens,), T.float32),
+        Row: T.Tensor((rows,), T.int32),
+        Adapter: T.Tensor((rows, channels) if add_adapter else (0,), T.float32),
+        Out: T.Tensor((rows, channels), T.float32),
+    ):
+        with T.Kernel(rows, T.ceildiv(channels, 512), threads=128) as (row, tile):
+            for j in T.Parallel(512):
+                k = tile * 512 + j
+                if k < channels:
+                    y = T.ieee_mul(T.cast(Y[Row[row] * pair, k], T.float32), Scale[row * pair // top_k])
+                    if pair == 2:
+                        tail = T.ieee_mul(T.cast(Y[Row[row] * 2 + 1, k], T.float32), Scale[row * 2 + 1])
+                        y = T.ieee_add(y, tail)
+                    Out[row, k] = T.ieee_add(y, Adapter[row, k]) if add_adapter else y
+
+    return unpack
+
+
 @tilelang.jit(
     pass_configs={"tl.enable_fast_math": False, "tl.disable_vectorize_256": True},
     compile_flags=["--fmad=false"],
 )
-def _prep_rows(channels: int, eps: float, save: bool, fp8: bool, decode: bool):
+def _prep_rows(channels: int, eps: float, save: bool, fp8: bool, decode: bool, wide: bool = False):
+    stream = T.float32 if wide else T.bfloat16
     if fp8:
         from .._internal.fp8 import quantize_row, zero_quantized_row
 
@@ -30,8 +131,8 @@ def _prep_rows(channels: int, eps: float, save: bool, fp8: bool, decode: bool):
 
     @T.prim_func
     def kernel(
-        X: T.Tensor((rows, channels), T.bfloat16),
-        Res: T.Tensor((rows, channels), T.bfloat16),
+        X: T.Tensor((rows, channels), stream),
+        Res: T.Tensor((rows, channels), stream),
         Weight: T.Tensor((channels,), T.bfloat16),
         Bias: T.Tensor((channels,), T.bfloat16),
         Mix: T.Tensor((channels,), T.bfloat16),
@@ -39,7 +140,7 @@ def _prep_rows(channels: int, eps: float, save: bool, fp8: bool, decode: bool):
         Indices: T.Tensor((rows if decode else batch,), T.int32),
         Status: T.Tensor((3,), T.int32),
         Saved: T.Tensor((rows if save else 0, channels), T.bfloat16),
-        ResOut: T.Tensor((rows, channels), T.bfloat16),
+        ResOut: T.Tensor((rows, channels), stream),
         Normed: T.Tensor((rows, channels), T.bfloat16),
         Flat: T.Tensor((rows if decode else 0, channels), T.bfloat16),
         FP8: T.Tensor((rows if fp8 else 0, channels), T.float8_e4m3fn),
@@ -61,7 +162,7 @@ def _prep_rows(channels: int, eps: float, save: bool, fp8: bool, decode: bool):
                 for r, c in T.Parallel(1, block):
                     values[r, c] = 0
                     if c < channels:
-                        values[r, c] = T.cast(T.cast(X[row, c], T.float32) + T.cast(Res[row, c], T.float32), T.bfloat16)
+                        values[r, c] = T.cast(T.cast(X[row, c], T.float32) + T.cast(Res[row, c], T.float32), stream)
                         ResOut[row, c] = values[r, c]
                 _normalize(values, centered, square, mean, variance, Weight, Bias, normalized, channels, eps)
                 for c in T.Parallel(block):
@@ -92,13 +193,13 @@ def _prep_rows(channels: int, eps: float, save: bool, fp8: bool, decode: bool):
 
 def moe_prep_rows(x, res, weight, bias, mix, pool, indices, status, eps, saved, quantize_fp8, *, decode):
     rows, channels = x.shape
-    res_out, normed = torch.empty_like(x), torch.empty_like(x)
-    flat = torch.empty_like(x) if decode else x.new_empty((0, channels))
+    res_out, normed = torch.empty_like(x), torch.empty_like(x, dtype=torch.bfloat16)
+    flat = torch.empty_like(normed) if decode else normed.new_empty((0, channels))
     fp8_rows = rows if quantize_fp8 else 0
     fp8 = x.new_empty((fp8_rows, channels), dtype=torch.float8_e4m3fn)
     scale = x.new_empty((fp8_rows, 1), dtype=torch.float32)
-    _prep_rows(channels, eps, saved is not None, quantize_fp8, decode)(
-        x, res, weight, bias, mix, pool, indices, status, x.new_empty((0, channels)) if saved is None else saved,
+    _prep_rows(channels, eps, saved is not None, quantize_fp8, decode, x.dtype == torch.float32)(
+        x, res, weight, bias, mix, pool, indices, status, normed.new_empty((0, channels)) if saved is None else saved,
         res_out, normed, flat, fp8, scale,
     )
     return res_out, normed, flat, fp8 if quantize_fp8 else None, scale if quantize_fp8 else None
@@ -637,7 +738,8 @@ def _deepembed_lookup(rank, vocab, id_dtype, backward=False, need_dp=False, need
 
 
 @tilelang.jit(pass_configs=_PASSES)
-def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, backward=False, small=False, scalar_rosa=False, wide_routes=False):
+def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, backward=False, small=False, scalar_rosa=False, wide_routes=False, wide_res=False):
+    stream = T.float32 if wide_res else T.bfloat16
     rows = T.dynamic("rows")
     # Narrow the output tile for decode without changing the K sequence.
     wide = channels % 128 == 0 and not small
@@ -657,9 +759,9 @@ def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, ba
         RosaIDs: T.Tensor((rows,) if rosa_dim else (0,), id_dtype),
         RosaEmb: T.Tensor((vocab, rosa_dim) if rosa_dim else (0,), T.bfloat16),
         RosaProj: T.Tensor((channels, rosa_dim) if rosa_dim else (0,), T.bfloat16),
-        Res: T.Tensor(row_shape if has_res else (0,), T.bfloat16),
-        DY: T.Tensor(row_shape if backward else (0,), T.bfloat16),
-        Y: T.Tensor(row_shape, route_type if backward else T.bfloat16),
+        Res: T.Tensor(row_shape if has_res else (0,), stream if has_res else T.bfloat16),
+        DY: T.Tensor(row_shape if backward else (0,), stream if backward else T.bfloat16),
+        Y: T.Tensor(row_shape, route_type if backward else stream),
     ):
         with T.Kernel(T.ceildiv(rows, block_m) * T.ceildiv(channels, block_n), threads=128) as tile:
             bm, bn = tile // T.ceildiv(channels, block_n), tile % T.ceildiv(channels, block_n)
@@ -716,7 +818,7 @@ def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, ba
                 shared_values = T.alloc_fragment((block_m, block_n), T.bfloat16)
                 T.copy(Shared[bm * block_m, bn * block_n], shared_values)
             if has_res:
-                res_values = T.alloc_fragment((block_m, block_n), T.bfloat16)
+                res_values = T.alloc_fragment((block_m, block_n), stream)
                 T.copy(Res[bm * block_m, bn * block_n], res_values)
             for i, j in T.Parallel(block_m, block_n):
                 col = bn * block_n + j
@@ -743,7 +845,7 @@ def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, ba
 
 
 @tilelang.jit(pass_configs=_PASSES)
-def _epilogue_weight_vjp(channels, features, vocab, id_dtype, has_shared, need_bias, aligned_rows, wide_routes=False):
+def _epilogue_weight_vjp(channels, features, vocab, id_dtype, has_shared, need_bias, aligned_rows, wide_routes=False, wide_dy=False):
     """Recompute elementwise operands as row-major tiles before the transposed MMA."""
     rows = T.dynamic("rows")
     rosa = vocab > 0
@@ -762,7 +864,7 @@ def _epilogue_weight_vjp(channels, features, vocab, id_dtype, has_shared, need_b
 
     @T.prim_func
     def cmix_weight_vjp(
-        DY: T.Tensor((rows, channels), T.bfloat16),
+        DY: T.Tensor((rows, channels), T.float32 if wide_dy else T.bfloat16),
         Routed: T.Tensor((0,) if rosa else (rows, channels), T.float32 if wide_routes else T.bfloat16),
         Shared: T.Tensor((rows, channels) if has_shared else (0,), T.bfloat16),
         IDs: T.Tensor((rows,) if rosa else (0,), id_dtype),
@@ -841,13 +943,13 @@ def _epilogue_weight_vjp(channels, features, vocab, id_dtype, has_shared, need_b
 
 
 @tilelang.jit(pass_configs=_PASSES)
-def _epilogue_input_vjp(channels, rank, has_shared, wide_routes):
+def _epilogue_input_vjp(channels, rank, has_shared, wide_routes, wide_dy):
     rows = T.dynamic("rows")
     block_m, block_n, copy_k = 64, 16, 64
 
     @T.prim_func
     def cmix_input_vjp(
-        DY: T.Tensor((rows, channels), T.bfloat16),
+        DY: T.Tensor((rows, channels), T.float32 if wide_dy else T.bfloat16),
         Routed: T.Tensor((rows, channels), T.float32 if wide_routes else T.bfloat16),
         Shared: T.Tensor((rows, channels) if has_shared else (0,), T.bfloat16),
         Weight: T.Tensor((rank, channels), T.bfloat16),
@@ -918,7 +1020,7 @@ def _rosa_embedding_vjp(features, vocab, id_dtype):
 
 
 @tilelang.jit(pass_configs=_PASSES)
-def _epilogue_bias_vjp(channels, has_shared, wide_routes):
+def _epilogue_bias_vjp(channels, has_shared, wide_routes, wide_dy):
     rows = T.dynamic("rows")
     block_c = 64
 
@@ -926,7 +1028,7 @@ def _epilogue_bias_vjp(channels, has_shared, wide_routes):
     def cmix_bias_vjp(
         Routed: T.Tensor((rows, channels), T.float32 if wide_routes else T.bfloat16),
         Shared: T.Tensor((rows, channels) if has_shared else (0,), T.bfloat16),
-        DY: T.Tensor((rows, channels), T.bfloat16),
+        DY: T.Tensor((rows, channels), T.float32 if wide_dy else T.bfloat16),
         Partial: T.Tensor((T.ceildiv(rows, _BIAS_ROWS), channels), T.float32),
     ):
         with T.Kernel(T.ceildiv(rows, _BIAS_ROWS), T.ceildiv(channels, block_c), threads=128) as (br, bc):
@@ -970,7 +1072,7 @@ def _forward(routed, shared, normed, ids, s_emb, s1, s2, s0, rosa_ids, rosa_emb,
     if rows.shape[0] == 0:
         if rank:
             p, ss = empty.new_empty((0, rank)), empty.new_empty((0, rank))
-        return torch.empty_like(routed, dtype=torch.bfloat16), p, ss
+        return torch.empty_like(routed, dtype=res.dtype if res is not None else torch.bfloat16), p, ss
     if rank:
         normed_rows = _rows(normed)
         p = _linear_forward(
@@ -984,10 +1086,10 @@ def _forward(routed, shared, normed, ids, s_emb, s1, s2, s0, rosa_ids, rosa_emb,
         )
     rosa_dim = 0 if rosa_emb is None else rosa_emb.shape[1]
     vocab = 0 if rosa_emb is None else rosa_emb.shape[0]
-    y = torch.empty_like(rows, dtype=torch.bfloat16)
+    y = torch.empty_like(rows, dtype=res.dtype if res is not None else torch.bfloat16)
     _epilogue(
         rows.shape[1], rank, rosa_dim, vocab, _id_dtype(rosa_ids), shared is not None, res is not None,
-        wide_routes=rows.dtype == torch.float32, small=rows.shape[0] <= 32, scalar_rosa=rosa_emb is not None and rosa_emb.data_ptr() % 16 != 0,
+        wide_routes=rows.dtype == torch.float32, wide_res=y.dtype == torch.float32, small=rows.shape[0] <= 32, scalar_rosa=rosa_emb is not None and rosa_emb.data_ptr() % 16 != 0,
     )(
         rows, empty if shared is None else _rows(shared), ss,
         empty if s2 is None else _kernel_input(s2), empty if s0 is None else _kernel_input(s0),
@@ -1017,7 +1119,8 @@ def _vjp(dy, saved, needed):
     if dy.numel() == 0:
         return tuple(None if t is None else t.new_zeros(t.shape) for t in _gradient_sources(saved, needed))
     dy = _rows(dy)
-    empty = dy.new_empty(0)
+    wide_dy = dy.dtype == torch.float32
+    empty = dy.new_empty(0, dtype=torch.bfloat16)
     empty_ids = dy.new_empty(0, dtype=torch.int32)
     drouted = dnormed = d_s_emb = d_s1 = d_s2 = d_s0 = d_rosa_emb = d_rosa_proj = None
     channels = dy.shape[-1]
@@ -1034,7 +1137,7 @@ def _vjp(dy, saved, needed):
         weight = _kernel_input(s2) if need_drouted or need_dss else empty
         if need_drouted:
             drouted = torch.empty_like(dy, dtype=routed.dtype)
-            _epilogue(channels, rank, 0, 0, "int32", False, False, True, wide_routes=wide_routes)(
+            _epilogue(channels, rank, 0, 0, "int32", False, False, True, wide_routes=wide_routes, wide_res=wide_dy)(
                 empty, empty, ss, weight, _kernel_input(s0), empty_ids, empty, empty, empty, dy, drouted,
             )
             drouted = drouted.view_as(routed)
@@ -1046,17 +1149,17 @@ def _vjp(dy, saved, needed):
             d_s2 = s2.new_empty(s2.shape)
             _epilogue_weight_vjp(
                 channels, rank, 0, "int32", has_shared, needed[7],
-                dy.shape[0] % _WEIGHT_COPY_ROWS == 0, wide_routes,
+                dy.shape[0] % _WEIGHT_COPY_ROWS == 0, wide_routes, wide_dy,
             )(
                 dy, rows, shared_rows, empty_ids, ss, d_s2, partial,
             )
         if needed[7]:
             if not needed[6]:
-                _epilogue_bias_vjp(channels, has_shared, wide_routes)(rows, shared_rows, dy, partial)
+                _epilogue_bias_vjp(channels, has_shared, wide_routes, wide_dy)(rows, shared_rows, dy, partial)
             d_s0 = sum_partials(partial)
         if need_dss:
             dss = torch.empty_like(ss)
-            _epilogue_input_vjp(channels, rank, has_shared, wide_routes)(dy, rows, shared_rows, weight, dss)
+            _epilogue_input_vjp(channels, rank, has_shared, wide_routes, wide_dy)(dy, rows, shared_rows, weight, dss)
             dp = torch.empty_like(p) if need_dp else empty
             emb_shape = (s_emb.shape[0], rank, rank)
             emb = s_emb.contiguous().view(emb_shape) if need_dp else empty
@@ -1083,6 +1186,9 @@ def _vjp(dy, saved, needed):
                 else:
                     d_s1 = linear_weight_vjp_fp32(dp, normed_rows).t().to(s1.dtype).contiguous()
     if needed[9] or needed[10]:
+        # The ROSA projection itself produces BF16. Only its own gradient
+        # crosses that cast. The residual and routed branch stay in FP32.
+        dy = dy.bfloat16()
         ids = _kernel_input(rosa_ids.reshape(-1))
         vocab, dim = rosa_emb.shape
         if needed[9]:
@@ -1158,8 +1264,8 @@ def _compiled_epilogue(
 @_compiled_epilogue.register_fake
 def _compiled_epilogue_fake(routed, shared, normed, ids, s_emb, s1, s2, s0, rosa_ids, rosa_emb, rosa_proj, res):
     features = (0,) if s1 is None else (routed.numel() // routed.shape[-1], s1.shape[1])
-    y = torch.empty_like(routed, dtype=torch.bfloat16)
-    return y, y.new_empty(features), y.new_empty(features)
+    y = torch.empty_like(routed, dtype=res.dtype if res is not None else torch.bfloat16)
+    return y, y.new_empty(features, dtype=torch.bfloat16), y.new_empty(features, dtype=torch.bfloat16)
 
 
 def _compiled_epilogue_context(ctx, inputs, output):

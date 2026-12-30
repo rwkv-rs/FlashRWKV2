@@ -60,15 +60,16 @@ def _check_save_normalized(buffer, x, *other_inputs):
 @tilelang.jit(pass_configs={"tl.enable_fast_math": False}, out_idx=[14, 15], compile_flags=["--fmad=false"])
 def _fused_forward(
     channels: int, count: int, eps: float, rows_per_block: int = 1,
-    save_normalized: bool = False,
+    save_normalized: bool = False, wide: bool = False,
 ):
+    stream = "float32" if wide else "bfloat16"
     rows, slots = T.dynamic("rows, slots")
     block, row_threads, layout = _row_layout(channels, rows_per_block)
 
     @T.prim_func
     def kernel(
-        X: T.Tensor((rows, channels), "bfloat16"),
-        res: T.Tensor((rows, channels), "bfloat16"),
+        X: T.Tensor((rows, channels), stream),
+        res: T.Tensor((rows, channels), stream),
         Weight: T.Tensor((channels,), "bfloat16"),
         Bias: T.Tensor((channels,), "bfloat16"),
         Mix0: T.Tensor((channels,), "bfloat16"),
@@ -81,7 +82,7 @@ def _fused_forward(
         Indices: T.Tensor((rows,), "int32"),
         Status: T.Tensor((3,), "int32"),
         Normalized: T.Tensor((rows if save_normalized else 0, channels), "bfloat16"),
-        Sum: T.Tensor((rows, channels), "bfloat16"),
+        Sum: T.Tensor((rows, channels), stream),
         Y: T.Tensor((count, rows, channels), "bfloat16"),
     ):
         with T.Kernel(T.ceildiv(rows, rows_per_block), threads=row_threads * rows_per_block) as tile:
@@ -101,7 +102,7 @@ def _fused_forward(
                 values[r, c] = 0
                 if row < rows and c < channels and Status[0] == 0 and row < Status[2]:
                     values[r, c] = T.cast(
-                        T.cast(X[row, c], "float32") + T.cast(res[row, c], "float32"), "bfloat16",
+                        T.cast(X[row, c], "float32") + T.cast(res[row, c], "float32"), stream,
                     )
                     Sum[row, c] = values[r, c]
                     previous[r, c] = Pool[Indices[row], c]
@@ -156,10 +157,10 @@ def fused_post_norm_tokenshift(
     # CMix reuses its pointer for the unused TMix parameter arguments.
     mix_args = mixes + (mixes[-1],) * (6 - len(mixes))
     save = save_normalized is not None
-    options = (x.shape[1], len(mixes), float(eps), group, save)
+    options = (x.shape[1], len(mixes), float(eps), group, save, x.dtype == torch.float32)
     total, output = _fused_forward(*options)(
         x, res, weight, bias, *mix_args, pool, indices, status,
-        save_normalized if save else x.new_empty((0, x.shape[1])),
+        save_normalized if save else pool.new_empty((0, x.shape[1])),
     )
     return total, tuple(output.unbind(0))
 

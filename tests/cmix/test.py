@@ -621,7 +621,7 @@ def _epilogue_reference(routed, *, fp32=True, **inputs):
         rosa = (compute(features) @ compute(proj.t())).bfloat16()
         out = (compute(out) + compute(rosa.masked_fill(ids[:, None] < 0, 0))).to(routed.dtype)
     if "residual" in inputs:
-        out = (compute(out) + compute(inputs["residual"].flatten(0, -2))).bfloat16()
+        out = (compute(out) + compute(inputs["residual"].flatten(0, -2))).to(inputs["residual"].dtype)
     return out.view_as(routed) if inputs else routed.clone()
 
 
@@ -695,22 +695,72 @@ def test_pretrain_cmix_deepembed_rosa_matches_reference(shape, mode, dtype, matr
             assert torch.equal(got, want)
 
 
-def test_routed_lora_epilogue_preserves_sub_ulp_updates():
+@pytest.mark.parametrize("stream", [torch.bfloat16, torch.float32])
+def test_routed_lora_epilogue_preserves_sub_ulp_updates(stream):
     from flashrwkv2 import infer_cmix_deepembed_rosa_forward_varlen, pretrain_cmix_deepembed_rosa_bf16
 
     torch.manual_seed(11)
     shape = (6, 64)
     routed = (_binary_grid(shape).float() + 2**-13).requires_grad_()
     inputs = _epilogue_inputs(shape, "all", torch.int32, True)
+    inputs["residual"] = inputs["residual"].to(stream).detach().requires_grad_()
     leaves = [routed, *(t for t in inputs.values() if t.requires_grad)]
     expected = _epilogue_reference(routed, **inputs)
     assert not torch.equal(expected, _epilogue_reference(routed.bfloat16(), **inputs))
     actual = pretrain_cmix_deepembed_rosa_bf16(routed, **inputs)
     assert torch.equal(actual, expected)
     assert torch.equal(infer_cmix_deepembed_rosa_forward_varlen(routed, **inputs), expected)
-    dy = _binary_grid(shape, step=1 / 4)
+    dy = torch.randn(shape, device="cuda", dtype=stream)
     for got, want in zip(torch.autograd.grad(actual, leaves, dy), torch.autograd.grad(expected, leaves, dy), strict=True):
         assert torch.equal(got, want)
+
+
+def test_cmix_grouped_nvfp4_ragged_layout():
+    from flashrwkv2 import cmix_grouped_nvfp4_layout
+    from flashrwkv2.cmix.tilelang import _split_nvfp4_rows, _unpack_nvfp4_rows
+
+    counts = [0, 1, 31, 0, 128, 5, 0, 127]
+    ids = torch.tensor([i for i, n in enumerate(counts) for _ in range(n)], device="cuda")
+    ptr = torch.tensor([0, *counts], device="cuda").cumsum(0, dtype=torch.int32)
+    order = torch.randperm(ids.numel(), device="cuda")
+    padded, rows, scales, paired = cmix_grouped_nvfp4_layout(ids, ptr, order)
+    offset = 0
+    for i, n in enumerate(counts):
+        assert padded[i] == offset
+        selected = order[ids == i]
+        local = torch.arange(n, device="cuda")
+        assert torch.equal(rows[selected], offset + local)
+        assert torch.equal(scales[selected], (offset + 127 * i) // 128 * 128 + local)
+        assert torch.equal(paired[selected], (2 * offset + 127 * i) // 128 * 128 + 2 * local)
+        offset += (n + 3) // 4 * 4
+
+    up = torch.randn((ids.numel(), 128), device="cuda")
+    act = (up + 2**-15).relu().square()
+    parts = _split_nvfp4_rows(128)(act, up)
+    assert torch.equal(parts[::2], up.relu().square().bfloat16())
+    assert torch.equal(parts[1::2], (act - up.relu().square()).bfloat16())
+    buf = torch.empty((2 * offset, 128), device="cuda", dtype=torch.bfloat16)
+    buf.view(offset, 2, 128)[rows.long()] = parts.view(-1, 2, 128)
+    scale = torch.randn(2 * ids.numel(), device="cuda")
+    adapter = torch.randn_like(up) * 1e-6
+    actual = _unpack_nvfp4_rows(128, 1, 2, True)(buf, scale, rows, adapter)
+    ref = parts.float() * scale[:, None]
+    assert torch.equal(actual, ref[::2] + ref[1::2] + adapter)
+
+
+def test_routed_lora_fp32_stream_layer_norm():
+    from flashrwkv2 import infer_embedding_ln0_forward_varlen, infer_post_norm_output_forward_varlen
+
+    x = (_binary_grid((17, 128)).float() + torch.randn(17, 128, device="cuda") * 0.001).requires_grad_()
+    weight, bias = _binary_grid((128,)), _binary_grid((128,))
+    actual = infer_embedding_ln0_forward_varlen(x, weight, bias)
+    expected = torch.nn.functional.layer_norm(x, (128,), weight.float(), bias.float())
+    assert actual.dtype == torch.bfloat16
+    assert torch.equal(actual, infer_post_norm_output_forward_varlen(x, torch.zeros_like(x), weight, bias))
+    torch.testing.assert_close(actual.float(), expected, rtol=0.004, atol=1e-5)
+    dy = _binary_grid(x.shape)
+    dx = torch.autograd.grad(actual, x, dy)[0]
+    torch.testing.assert_close(dx, torch.autograd.grad(expected, x, dy)[0], rtol=1e-4, atol=1e-5)
 
 
 def test_pretrain_cmix_deepembed_rosa_checks_optional_groups_and_shapes():

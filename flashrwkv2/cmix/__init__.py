@@ -199,7 +199,11 @@ def pretrain_cmix_deepembed_rosa_bf16(
             raise ValueError("CMix epilogue activations must be contiguous and match routed_out")
     if not routed_out.is_cuda or routed_out.dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("routed_out must be CUDA bfloat16 or float32")
-    for tensor in (shared_out, normed, s_emb, s1, s2, s0, rosa_emb, rosa_proj, residual):
+    if residual is not None and (
+        residual.device != routed_out.device or residual.dtype not in (torch.bfloat16, routed_out.dtype)
+    ):
+        raise ValueError("residual must use BF16 or the routed dtype on the same device")
+    for tensor in (shared_out, normed, s_emb, s1, s2, s0, rosa_emb, rosa_proj):
         if tensor is not None and (
             tensor.device != routed_out.device or not tensor.is_cuda or tensor.dtype != torch.bfloat16
         ):
@@ -312,6 +316,75 @@ def infer_cmix_routed_lora_bf16(
     return routed_lora(
         x, base, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, float(scaling), relu_squared,
         fp32_output=fp32_output,
+    )
+
+
+def cmix_grouped_nvfp4_layout(
+    ids: torch.Tensor, indptr: torch.Tensor, order: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Map expert-sorted rows to SM12x four-row groups and swizzled scale tiles."""
+    from .tilelang import _id_dtype, _nvfp4_layout
+
+    if not ids.numel():
+        return indptr, indptr[:0], indptr[:0], indptr[:0]
+    counts = (indptr.diff() + 3) & -4
+    padded = torch.cat((indptr[:1], counts.cumsum(0, dtype=torch.int32)))
+    # Only permute row addresses. The large projections stay in slot order.
+    rows, scales, paired = _nvfp4_layout(_id_dtype(ids), order is not None)(
+        ids, indptr, padded, order if order is not None else ids.new_empty(0, dtype=torch.int64),
+    )
+    return padded, rows, scales, paired
+
+
+def cmix_grouped_nvfp4_mm(
+    x: torch.Tensor,
+    weight: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    padded: torch.Tensor,
+    rows: torch.Tensor,
+    sf_rows: torch.Tensor,
+    paired_sf_rows: torch.Tensor,
+    *,
+    base_up: torch.Tensor | None = None,
+    adapter: torch.Tensor | None = None,
+    top_k: int = 1,
+) -> torch.Tensor:
+    """Apply a packed NVFP4 bank with independent FlashInfer per-token scales.
+
+    Both forward and input gradients use the same GEMM. The returned FP32
+    rows include the per-token scale, so the caller can add an adapter
+    without quantizing the sum or changing a neighbouring token's scale.
+    """
+    import flashinfer
+    from flashinfer.gemm import group_gemm_nvfp4_nt_groupwise
+    from .tilelang import _pack_nvfp4_rows, _split_nvfp4_rows, _unpack_nvfp4_rows
+
+    w, w_sf, w_alpha = weight
+    if not x.size(0):
+        return x.new_empty((0, w.size(1)), dtype=torch.float32)
+    pair = 1
+    if base_up is not None:
+        # Interleave the independent down-projection inputs. They share one
+        # weight tile and one GEMM but keep separate scales through the store.
+        x = _split_nvfp4_rows(x.size(1))(x, base_up)
+        pair, padded, sf_rows = 2, padded * 2, paired_sf_rows
+    q, sf, token_scale = flashinfer.nvfp4_quantize(
+        x.bfloat16().contiguous(), 1.0 / (448 * 6),
+        sfLayout=flashinfer.SfLayout.layout_linear, per_token_activation=True, backend="cuda",
+    )
+    q = q.view(torch.uint8).reshape(x.size(0), -1)
+    sf = sf.view(torch.uint8).reshape(x.size(0), -1)
+    # Fixed capacities keep CUDA graph capture free of device-to-host reads.
+    capacity = ((rows.numel() + 3 * w.size(0) + 3) & -4) * pair
+    sf_capacity = (capacity + 127 * w.size(0) + 127) & -128
+    a = q.new_empty((capacity, q.size(1)))
+    a_sf = sf.new_empty((sf_capacity, sf.size(1)))
+    _pack_nvfp4_rows(sf.size(1), top_k, pair)(q, sf, rows, sf_rows, a, a_sf.view(-1))
+    out = group_gemm_nvfp4_nt_groupwise(
+        a, w, a_sf, w_sf, padded, alpha=w_alpha, tile_m=128, tile_n=32 if rows.numel() * pair < w.size(0) else 128, tile_k=128,
+        swap_ab=True, out_dtype=torch.bfloat16,
+    )
+    return _unpack_nvfp4_rows(w.size(1), top_k, pair, adapter is not None)(
+        out, token_scale.view(-1), rows, token_scale.new_empty(0) if adapter is None else adapter,
     )
 
 
@@ -548,7 +621,8 @@ def infer_cmix_deepembed_rosa_forward_varlen(
     _check_moe_tensor("routed_out", routed_out, routed_out, (rows, channels), (torch.bfloat16, torch.float32))
     for name, tensor in (("shared_out", shared_out), ("residual", residual)):
         if tensor is not None:
-            _check_moe_tensor(name, tensor, routed_out, (rows, channels))
+            dtypes = (torch.bfloat16, torch.float32) if name == "residual" and routed_out.dtype == torch.float32 else (torch.bfloat16,)
+            _check_moe_tensor(name, tensor, routed_out, (rows, channels), dtypes)
     deepembed = (normed, input_ids, s_emb, s1, s2, s0)
     rosa = (rosa_tokens, rosa_emb, rosa_proj)
     if any(t is not None for t in deepembed):
@@ -850,6 +924,8 @@ __all__ = [
     "infer_cmix_postnorm_tokenshift_forward_varlen",
     "infer_cmix_rosa_forward_varlen",
     "infer_cmix_routed_lora_bf16",
+    "cmix_grouped_nvfp4_layout",
+    "cmix_grouped_nvfp4_mm",
     "infer_cmix_routed_lora_nvfp4",
     "prepare_cmix_rosa_state",
     "pretrain_cmix_bf16",
