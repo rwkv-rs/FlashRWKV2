@@ -23,12 +23,15 @@ def _extension():
 
 
 from .cmix import (
+    cmix_grouped_nvfp4_down,
+    cmix_grouped_nvfp4_layout,
+    cmix_grouped_nvfp4_mm,
+    cmix_routed_lora_expand,
+    cmix_routed_lora_h,
     infer_cmix_deepembed_rosa_forward_varlen,
     infer_cmix_forward_varlen,
     infer_cmix_postnorm_tokenshift_forward_varlen,
     infer_cmix_rosa_forward_varlen,
-    cmix_grouped_nvfp4_layout,
-    cmix_grouped_nvfp4_mm,
     infer_cmix_routed_lora_bf16,
     infer_cmix_routed_lora_nvfp4,
     prepare_cmix_rosa_state,
@@ -90,12 +93,15 @@ def __getattr__(name):
 
 
 __all__ = [
+    "cmix_grouped_nvfp4_down",
+    "cmix_grouped_nvfp4_layout",
+    "cmix_grouped_nvfp4_mm",
+    "cmix_routed_lora_expand",
+    "cmix_routed_lora_h",
     "infer_cmix_deepembed_rosa_forward_varlen",
     "infer_cmix_forward_varlen",
     "infer_cmix_postnorm_tokenshift_forward_varlen",
     "infer_cmix_rosa_forward_varlen",
-    "cmix_grouped_nvfp4_layout",
-    "cmix_grouped_nvfp4_mm",
     "infer_cmix_routed_lora_bf16",
     "infer_cmix_routed_lora_nvfp4",
     "infer_embedding_ln0_forward_varlen",

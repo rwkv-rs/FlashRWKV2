@@ -12,9 +12,56 @@ from .._internal.linear import _forward as _linear_forward
 from ..post_norm.tilelang import _normalize, _row_layout
 
 
-@tilelang.jit(out_idx=[4, 5, 6])
-def _nvfp4_layout(id_dtype: str, permute: bool):
-    rows, offsets = T.dynamic("rows, offsets")
+@tilelang.jit(out_idx=[1, 2, 3])
+def _nvfp4_decode_layout(id_dtype: str, experts: int):
+    rows, capacity, blocks = T.dynamic("rows, capacity, blocks")
+
+    @T.prim_func
+    def layout(
+        Id: T.Tensor((rows,), id_dtype),
+        Padded: T.Tensor((experts + 1,), T.int32),
+        Row: T.Tensor((rows,), T.int32),
+        Scale: T.Tensor((rows,), T.int32),
+        Slots: T.Tensor((capacity,), T.int32),
+        Expert: T.Tensor((blocks,), T.int32),
+    ):
+        with T.Kernel(1, threads=256):
+            counts = T.alloc_shared((256,), T.int32)
+            offsets = T.alloc_shared((256,), T.int32)
+            local = T.alloc_shared((256,), T.int32)
+            T.clear(counts)
+            for i in T.Parallel(256):
+                if i < rows:
+                    e = T.cast(Id[i], T.int32)
+                    local[i] = T.atomic_add(counts[e], 1, return_prev=True)
+            T.sync_threads()
+            for i in T.Parallel(256):
+                counts[i] = T.ceildiv(counts[i], 16) * 16
+            T.cumsum(counts, offsets)
+            for i in T.Parallel(256):
+                if i < experts:
+                    Padded[i] = offsets[i] - counts[i]
+                if i == 0:
+                    Padded[experts] = offsets[experts - 1]
+            for i in T.Parallel(capacity):
+                Slots[i] = rows
+            T.sync_threads()
+            for i in T.Parallel(256):
+                if i < rows:
+                    e = T.cast(Id[i], T.int32)
+                    start = offsets[e] - counts[e]
+                    Row[i] = start + local[i]
+                    Scale[i] = ((start + e * 127) // 128) * 128 + local[i]
+                    Slots[start + local[i]] = i
+                    if local[i] % 16 == 0:
+                        Expert[(start + local[i]) // 16] = e
+
+    return layout
+
+
+@tilelang.jit(out_idx=[4, 5])
+def _nvfp4_layout(id_dtype: str, permute: bool, block_size: int):
+    rows, offsets, capacity, blocks = T.dynamic("rows, offsets, capacity, blocks")
 
     @T.prim_func
     def layout(
@@ -24,7 +71,8 @@ def _nvfp4_layout(id_dtype: str, permute: bool):
         Order: T.Tensor((rows if permute else 0,), T.int64),
         Row: T.Tensor((rows,), T.int32),
         Scale: T.Tensor((rows,), T.int32),
-        Pair: T.Tensor((rows,), T.int32),
+        Slots: T.Tensor((capacity,), T.int32),
+        Expert: T.Tensor((blocks,), T.int32),
     ):
         with T.Kernel(T.ceildiv(rows, 128), threads=128) as block:
             for j in T.Parallel(128):
@@ -36,13 +84,15 @@ def _nvfp4_layout(id_dtype: str, permute: bool):
                     slot = T.cast(Order[i], T.int32) if permute else i
                     Row[slot] = start + local
                     Scale[slot] = ((start + e * 127) // 128) * 128 + local
-                    Pair[slot] = ((2 * start + e * 127) // 128) * 128 + 2 * local
+                    Slots[start + local] = slot
+                    if local % block_size == 0:
+                        Expert[(start + local) // block_size] = e
 
     return layout
 
 
 @tilelang.jit
-def _pack_nvfp4_rows(width: int, top_k: int, pair: int):
+def _pack_nvfp4_rows(width: int, top_k: int):
     rows, capacity, scale_capacity, tokens = T.dynamic("rows, capacity, scale_capacity, tokens")
 
     @T.prim_func
@@ -54,20 +104,19 @@ def _pack_nvfp4_rows(width: int, top_k: int, pair: int):
         A: T.Tensor((capacity, width * 8), T.uint8),
         SF: T.Tensor((scale_capacity * width,), T.uint8),
     ):
-        with T.Kernel(rows * pair, threads=128) as slot:
-            row, part = slot // pair, slot % pair
+        with T.Kernel(rows, threads=128) as slot:
             # CUTLASS SM12x stores 128 rows x 4 scale bytes per tile.
             for col in T.Parallel(width):
-                m = ScaleRow[row] + part
+                m = ScaleRow[slot]
                 idx = (m // 128) * (128 * width) + (col // 4) * 512 + (m % 32) * 16 + (m % 128 // 32) * 4 + col % 4
                 SF[idx] = Scales[slot // top_k, col]
             for k in T.Parallel(width * 8):
-                A[Row[row] * pair + part, k] = Codes[slot // top_k, k]
+                A[Row[slot], k] = Codes[slot // top_k, k]
 
     return pack
 
 
-@tilelang.jit(out_idx=[2])
+@tilelang.jit(out_idx=[2, 3, 4], compile_flags=["--fmad=false"])
 def _split_nvfp4_rows(channels: int):
     rows = T.dynamic("rows")
 
@@ -75,20 +124,25 @@ def _split_nvfp4_rows(channels: int):
     def split(
         X: T.Tensor((rows, channels), T.float32),
         Base: T.Tensor((rows, channels), T.float32),
-        Out: T.Tensor((rows * 2, channels), T.bfloat16),
+        Out: T.Tensor((rows, channels), T.bfloat16),
+        High: T.Tensor((rows, channels), T.bfloat16),
+        Low: T.Tensor((rows, channels), T.bfloat16),
     ):
         with T.Kernel(rows, threads=128) as row:
             for k in T.Parallel(channels):
                 positive = T.max(Base[row, k], T.float32(0))
                 activated = T.ieee_mul(positive, positive)
-                Out[row * 2, k] = activated
-                Out[row * 2 + 1, k] = T.ieee_add(X[row, k], -activated)
+                delta = T.ieee_add(X[row, k], -activated)
+                high = T.cast(delta, T.bfloat16)
+                Out[row, k] = activated
+                High[row, k] = high
+                Low[row, k] = T.ieee_add(delta, -T.cast(high, T.float32))
 
     return split
 
 
 @tilelang.jit(out_idx=[4], compile_flags=["--fmad=false"])
-def _unpack_nvfp4_rows(channels: int, top_k: int, pair: int, add_adapter: bool):
+def _unpack_nvfp4_rows(channels: int, top_k: int, dtype: str, add: bool):
     rows, capacity, tokens = T.dynamic("rows, capacity, tokens")
 
     @T.prim_func
@@ -96,20 +150,241 @@ def _unpack_nvfp4_rows(channels: int, top_k: int, pair: int, add_adapter: bool):
         Y: T.Tensor((capacity, channels), T.bfloat16),
         Scale: T.Tensor((tokens,), T.float32),
         Row: T.Tensor((rows,), T.int32),
-        Adapter: T.Tensor((rows, channels) if add_adapter else (0,), T.float32),
-        Out: T.Tensor((rows, channels), T.float32),
+        Adapter: T.Tensor((rows if add else 0, channels), dtype),
+        Out: T.Tensor((rows, channels), dtype),
     ):
         with T.Kernel(rows, T.ceildiv(channels, 512), threads=128) as (row, tile):
             for j in T.Parallel(512):
                 k = tile * 512 + j
                 if k < channels:
-                    y = T.ieee_mul(T.cast(Y[Row[row] * pair, k], T.float32), Scale[row * pair // top_k])
-                    if pair == 2:
-                        tail = T.ieee_mul(T.cast(Y[Row[row] * 2 + 1, k], T.float32), Scale[row * 2 + 1])
-                        y = T.ieee_add(y, tail)
-                    Out[row, k] = T.ieee_add(y, Adapter[row, k]) if add_adapter else y
+                    base = T.cast(T.ieee_mul(T.cast(Y[Row[row], k], T.float32), Scale[row // top_k]), dtype)
+                    Out[row, k] = base + Adapter[row, k] if add else base
 
     return unpack
+
+
+@T.macro
+def _expand_lora(H, B, Slots, hi, lo, start, n, e, bm, bn, rows, R):
+    # Keep the rank bottleneck in FP32. Both parts share the B tile.
+    T.clear(lo)
+    T.clear(hi)
+    hs = T.alloc_shared((bm, 16), T.bfloat16)
+    dt = T.alloc_shared((bm, 16), T.bfloat16)
+    bs = T.alloc_shared((bn, 16), T.bfloat16)
+    for r in T.serial(T.ceildiv(R, 16)):
+        for i, j in T.Parallel(bm, 16):
+            row = Slots[start + i]
+            value = T.if_then_else(row < rows and r * 16 + j < R, H[row, r * 16 + j], T.float32(0))
+            high = T.cast(value, T.bfloat16)
+            hs[i, j] = high
+            dt[i, j] = T.cast(T.ieee_add(value, -T.cast(high, T.float32)), T.bfloat16)
+        T.copy(B[e, n : n + bn, r * 16 : r * 16 + 16], bs)
+        T.gemm(hs, bs, hi, transpose_B=True, policy=T.GemmWarpPolicy.FullCol)
+        T.gemm(dt, bs, lo, transpose_B=True, policy=T.GemmWarpPolicy.FullCol)
+
+
+# PTX ISA, Block Scaling and MMA fragments for m16n8k64 on SM12x.
+# https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#block-scaling
+# The native base and both BF16 components share the same packed tile.
+_NVFP4_MMA = r"""
+namespace rwkv_fp4 {
+using U = unsigned;
+__device__ __forceinline__ U ld32(const void *p) { return *reinterpret_cast<const U *>(p); }
+__device__ __forceinline__ void nvmm(float *c, U a0, U a1, U a2, U a3, U b0, U b1, U sa, U sb) {
+    asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%12,%12}, {%11}, {%12,%12};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sa), "r"(sb), "h"((unsigned short)0));
+}
+
+// Each quad supplies two 16-value-block scale vectors for A and one for B.
+// One warp owns a 16-column strip, with four FP32 accumulators per m16n8k64.
+template <int K, int BM, int TOP = 1, int STRIDE = 128>
+__device__ __forceinline__ void accumulate_nvfp4(const unsigned char *Q, const unsigned char *SF, const void *Wp,
+                                                 const void *SWp, const int *Slots, int rows, int chunk, int n,
+                                                 float *C) {
+    auto W = (const unsigned char *)Wp, SW = (const unsigned char *)SWp;
+    int t = threadIdx.x, warp = t / 32, g = (t / 4) % 8, l = t % 4;
+#pragma unroll
+    for (int tile = 0; tile < BM / 16; ++tile) {
+        int m0 = Slots[g + 16 * tile], m1 = Slots[g + 8 + 16 * tile];
+        if (m0 >= rows)
+            m0 = 0;
+        if (m1 >= rows)
+            m1 = 0;
+        m0 /= TOP;
+        m1 /= TOP;
+#pragma unroll
+        for (int a = 0; a < 2; ++a) {
+            auto *p = Q + (long long)m0 * (K / 2) + chunk * 64 + a * 32 + l * 4;
+            auto *q = Q + (long long)m1 * (K / 2) + chunk * 64 + a * 32 + l * 4;
+            U sa = ld32(SF + (long long)((l & 1) ? m1 : m0) * (K / 16) + chunk * 8 + a * 4);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int v = warp * 16 + j * 8 + g;
+                auto *r = W + v * (STRIDE / 2) + a * 32 + l * 4;
+                U sb = ld32(SW + a * 512 + ((n + v) % 32) * 16 + ((n + v) % 128 / 32) * 4);
+                nvmm(C + 8 * tile + j * 4, ld32(p), ld32(q), ld32(p + 16), ld32(q + 16), ld32(r), ld32(r + 16), sa, sb);
+            }
+        }
+    }
+}
+} // namespace rwkv_fp4
+"""
+
+
+def _nvfp4_acc_layout(bm, bn):
+    return T.Fragment(
+        (bm, bn),
+        forward_thread_fn=lambda i, j: (j // 16) * 32 + (i % 8) * 4 + j % 8 // 2,
+        forward_index_fn=lambda i, j: i // 16 * 8 + j % 16 // 8 * 4 + i % 16 // 8 * 2 + j % 2,
+    )
+
+
+@tilelang.jit(out_idx=[9], pass_configs={"tl.enable_fast_math": False}, compile_flags=["--fmad=false"])
+def _nvfp4_up(K, N, top_k):
+    bm, bn = 16, 64
+    mma = f"rwkv_fp4::accumulate_nvfp4<{K},{bm},{top_k},{K}>"
+    acc_layout = _nvfp4_acc_layout(bm, bn)
+    rows, E, cap, blocks = T.dynamic("rows,E,cap,blocks")
+
+    @T.prim_func
+    def kernel(
+        Q: T.Tensor((rows, K // 2), T.uint8),
+        S: T.Tensor((rows, K // 16), T.uint8),
+        TS: T.Tensor((rows,), T.float32),
+        W: T.Tensor((E, N, K // 2), T.uint8),
+        SW: T.Tensor((E, N // 128, K // 64, 32, 16), T.uint8),
+        GS: T.Tensor((E,), T.float32),
+        Slots: T.Tensor((cap,), T.int32),
+        Expert: T.Tensor((blocks,), T.int32),
+        Count: T.Tensor((1,), T.int32),
+        Out: T.Tensor((rows * top_k, N), T.float32),
+    ):
+        with T.Kernel(blocks * (N // bn), threads=bn * 2, prelude=_NVFP4_MMA) as tile:
+            start, n = tile // (N // bn) * bm, tile % (N // bn) * bn
+            if start < Count[0]:
+                e = T.alloc_var(T.int32, init=Expert[start // bm])
+                T.assume(e >= 0)
+                T.assume(e < E)
+                base = T.alloc_fragment((bm, bn), T.float32)
+                T.annotate_layout({base: acc_layout})
+                T.clear(base)
+                for k in T.unroll(K // 128):
+                    T.evaluate(
+                        T.call_extern(
+                            "void",
+                            mma,
+                            Q.access_ptr("r"),
+                            S.access_ptr("r"),
+                            W.access_ptr("r", offset=(e * N + n) * (K // 2) + k * 64),
+                            SW.access_ptr("r", offset=((e * (N // 128) + n // 128) * (K // 64) + k * 2) * 512),
+                            Slots.access_ptr("r", offset=start),
+                            rows * top_k,
+                            k,
+                            n,
+                            base.access_ptr("rw"),
+                        )
+                    )
+                for i, j in T.Parallel(bm, bn):
+                    s = Slots[start + i]
+                    if s < rows * top_k:
+                        Out[s, n + j] = T.cast(T.cast(base[i, j] * GS[e], T.bfloat16), T.float32) * TS[s // top_k]
+
+    return kernel
+
+
+@tilelang.jit(
+    out_idx=[14],
+    pass_configs={"tl.enable_fast_math": False, "tl.disable_warp_specialized": True, "tl.disable_wgmma": True},
+    compile_flags=["--fmad=false"],
+)
+def _nvfp4_lora_down(K, N, R):
+    bm, bn = 16, 64
+    mma = f"rwkv_fp4::accumulate_nvfp4<{K},{bm}>"
+    acc_layout = _nvfp4_acc_layout(bm, bn)
+    rows, E, cap, blocks = T.dynamic("rows,E,cap,blocks")
+
+    @T.prim_func
+    def kernel(
+        Q: T.Tensor((rows, K // 2), T.uint8),
+        S: T.Tensor((rows, K // 16), T.uint8),
+        TS: T.Tensor((rows,), T.float32),
+        W: T.Tensor((E, N, K // 2), T.uint8),
+        SW: T.Tensor((E, N // 128, K // 64, 32, 16), T.float8_e4m3fn),
+        GS: T.Tensor((E,), T.float32),
+        Slots: T.Tensor((cap,), T.int32),
+        Expert: T.Tensor((blocks,), T.int32),
+        Count: T.Tensor((1,), T.int32),
+        X: T.Tensor((rows, K), T.bfloat16),
+        Low: T.Tensor((rows, K), T.bfloat16),
+        H: T.Tensor((rows, R), T.float32),
+        B: T.Tensor((E, N, R), T.bfloat16),
+        Scale: T.float32,
+        Out: T.Tensor((rows, N), T.float32),
+    ):
+        with T.Kernel(T.min(cap // bm, rows) * (N // bn), threads=bn * 2, prelude=_NVFP4_MMA) as tile:
+            start, n = tile // (N // bn) * bm, tile % (N // bn) * bn
+            if start < Count[0]:
+                e = T.alloc_var(T.int32, init=Expert[start // bm])
+                T.assume(e >= 0)
+                T.assume(e < E)
+                W4 = T.view(W, (E, N, K), dtype=T.float4_e2m1fn)
+                packed = T.alloc_shared((bn, 128), T.float4_e2m1fn)
+                scales = T.alloc_shared((2, 32, 16), T.float8_e4m3fn)
+                xs = T.alloc_shared((bm, 128), T.bfloat16)
+                low = T.alloc_shared((bm, 128), T.bfloat16)
+                weights = T.alloc_fragment((bn, 128), T.bfloat16)
+                base = T.alloc_fragment((bm, bn), T.float32)
+                T.annotate_layout({base: acc_layout})
+                dhi = T.alloc_fragment((bm, bn), T.float32)
+                dlo = T.alloc_fragment((bm, bn), T.float32)
+                T.clear(base)
+                T.clear(dhi)
+                T.clear(dlo)
+                for k in T.serial(K // 128):
+                    T.copy(W4[e, n : n + bn, k * 128 : (k + 1) * 128], packed)
+                    T.copy(SW[e, n // 128, k * 2 : k * 2 + 2, :, :], scales)
+                    for i, j in T.Parallel(bm, 128, annotations={"parallel_prefer_async": True}):
+                        slot = Slots[start + i]
+                        xs[i, j] = T.if_then_else(slot < rows, X[slot, k * 128 + j], T.bfloat16(0))
+                        low[i, j] = T.if_then_else(slot < rows, Low[slot, k * 128 + j], T.bfloat16(0))
+                    for i, j in T.Parallel(bn, 128):
+                        sf = scales[j // 64, i % 32, (n + i) % 128 // 32 * 4 + j // 16 % 4]
+                        weights[i, j] = T.cast(packed[i, j], T.bfloat16) * T.cast(sf, T.bfloat16)
+                    T.evaluate(
+                        T.call_extern(
+                            "void",
+                            mma,
+                            Q.access_ptr("r"),
+                            S.access_ptr("r"),
+                            packed.access_ptr("r"),
+                            scales.access_ptr("r"),
+                            Slots.access_ptr("r", offset=start),
+                            rows,
+                            k,
+                            n,
+                            base.access_ptr("rw"),
+                        )
+                    )
+                    T.gemm(xs, weights, dhi, transpose_B=True, policy=T.GemmWarpPolicy.FullCol)
+                    T.gemm(low, weights, dlo, transpose_B=True, policy=T.GemmWarpPolicy.FullCol)
+                lo = T.alloc_fragment((bm, bn), T.float32)
+                hi = T.alloc_fragment((bm, bn), T.float32)
+                if R:
+                    _expand_lora(H, B, Slots, hi, lo, start, n, e, bm, bn, rows, R)
+                for i, j in T.Parallel(bm, bn):
+                    s = Slots[start + i]
+                    if s < rows:
+                        frozen = T.cast(T.cast(base[i, j] * GS[e], T.bfloat16), T.float32) * TS[s]
+                        change = T.ieee_mul(T.ieee_add(dhi[i, j], dlo[i, j]), GS[e])
+                        if R:
+                            adapter = T.ieee_mul(T.ieee_add(hi[i, j], lo[i, j]), Scale)
+                            Out[s, n + j] = T.ieee_add(frozen, T.ieee_add(change, adapter))
+                        else:
+                            Out[s, n + j] = T.ieee_add(frozen, change)
+
+    return kernel
 
 
 @tilelang.jit(
@@ -485,21 +760,23 @@ _ROSA_WEIGHT_COPY_ROWS = 128
 
 
 @tilelang.jit(pass_configs=_PASSES)
-def _routed_lora_a(channels, rank, block_size, top_k):
+def _routed_lora_a(channels, rank, block_size, top_k, wide=False, split=False):
     rows, experts, capacity, blocks = T.dynamic("rows, experts, capacity, blocks")
     bm, br = min(block_size, 32), min(64, max(16, tilelang.next_power_of_2(rank)))
     bk = 128 if channels % 128 == 0 else _MMA_K
+    if wide and not split and br == 16 and channels % 256 == 0:
+        bk = 256
     tiles = T.ceildiv(rank, br)
     threads = 32 * min(4, (bm // 16) * (br // 16))
 
     @T.prim_func
     def kernel(
-        X: T.Tensor((rows, channels), T.bfloat16),
+        X: T.Tensor((rows, channels), T.float32 if split else T.bfloat16),
         A: T.Tensor((experts, rank, channels), T.bfloat16),
         Slots: T.Tensor((capacity,), T.int32),
         Expert: T.Tensor((blocks,), T.int32),
         Count: T.Tensor((1,), T.int32),
-        H: T.Tensor((capacity, rank), T.bfloat16),
+        H: T.Tensor((rows * top_k if wide else capacity, rank), T.float32 if wide else T.bfloat16),
     ):
         with T.Kernel(T.ceildiv(capacity, bm) * tiles, threads=threads) as tile:
             start, r = tile // tiles * bm, tile % tiles * br
@@ -509,21 +786,34 @@ def _routed_lora_a(channels, rank, block_size, top_k):
                 weights = T.alloc_shared((br, bk), T.bfloat16)
                 acc = T.alloc_fragment((bm, br), T.float32)
                 T.clear(acc)
+                if split:
+                    low = T.alloc_shared((bm, bk), T.bfloat16)
+                    error = T.alloc_fragment((bm, br), T.float32)
+                    T.clear(error)
                 for k in T.Pipelined(T.ceildiv(channels, bk), num_stages=2):
-                    for i, j in T.Parallel(bm, bk):
+                    for i, j in T.Parallel(bm, bk, annotations={"parallel_prefer_async": wide and not split}):
                         m, col = start + i, k * bk + j
                         slot = T.if_then_else(m < Count[0], Slots[m], rows * top_k)
-                        xs[i, j] = T.if_then_else(
-                            slot < rows * top_k and col < channels, X[slot // top_k, col], T.bfloat16(0)
+                        v = T.if_then_else(
+                            slot < rows * top_k and col < channels,
+                            X[slot // top_k, col],
+                            T.float32(0) if split else T.bfloat16(0),
                         )
-                    T.copy(A[e, r:r + br, k * bk:(k + 1) * bk], weights)
-                    for group in T.unroll(bk // _MMA_K):
-                        T.gemm(
-                            xs[:, group * _MMA_K:(group + 1) * _MMA_K],
-                            weights[:, group * _MMA_K:(group + 1) * _MMA_K],
-                            acc, transpose_B=True,
-                        )
-                T.copy(acc, H[start, r])
+                        high = T.cast(v, T.bfloat16)
+                        xs[i, j] = high
+                        if split:
+                            low[i, j] = T.ieee_add(v, -T.cast(high, T.float32))
+                    T.copy(A[e, r : r + br, k * bk : (k + 1) * bk], weights)
+                    T.gemm(xs, weights, acc, transpose_B=True)
+                    if split:
+                        T.gemm(low, weights, error, transpose_B=True)
+                if wide:
+                    for i, j in T.Parallel(bm, br):
+                        slot = Slots[start + i]
+                        if slot < rows * top_k and r + j < rank:
+                            H[slot, r + j] = T.ieee_add(acc[i, j], error[i, j]) if split else acc[i, j]
+                else:
+                    T.copy(acc, H[start, r])
 
     return kernel
 
@@ -560,14 +850,14 @@ def _routed_lora_output(H, B, Base, Slots, Count, Scale, Y, start, n, e, bm, bn,
 
 
 @tilelang.jit(pass_configs=_PASSES)
-def _routed_lora_b(outputs, rank, block_size, relu_squared, out_dtype):
+def _routed_lora_b(outputs, rank, block_size, relu_squared, out_dtype, wide=False):
     slots, experts, capacity, blocks = T.dynamic("slots, experts, capacity, blocks")
     bm, bn = min(block_size, 32), 64
     tiles = T.ceildiv(outputs, bn)
 
     @T.prim_func
     def kernel(
-        H: T.Tensor((capacity, rank), T.bfloat16),
+        H: T.Tensor((slots if wide else capacity, rank), T.float32 if wide else T.bfloat16),
         B: T.Tensor((experts, outputs, rank), T.bfloat16),
         Base: T.Tensor((slots, outputs), T.float32),
         Slots: T.Tensor((capacity,), T.int32),
@@ -580,7 +870,21 @@ def _routed_lora_b(outputs, rank, block_size, relu_squared, out_dtype):
             start, n = tile // tiles * bm, tile % tiles * bn
             if start < Count[0]:
                 e = Expert[start // block_size]
-                _routed_lora_output(H, B, Base, Slots, Count, Scale, Y, start, n, e, bm, bn, rank, relu_squared, None, None)
+                if wide:
+                    hi = T.alloc_fragment((bm, bn), T.float32)
+                    lo = T.alloc_fragment((bm, bn), T.float32)
+                    _expand_lora(H, B, Slots, hi, lo, start, n, e, bm, bn, slots, rank)
+                    for i, j in T.Parallel(bm, bn):
+                        slot = Slots[start + i]
+                        if slot < slots and n + j < outputs:
+                            d = T.ieee_mul(T.ieee_add(hi[i, j], lo[i, j]), Scale)
+                            y = T.ieee_add(Base[slot, n + j], d)
+                            v = T.max(y, T.float32(0))
+                            Y[slot, n + j] = T.ieee_mul(v, v) if relu_squared else y
+                else:
+                    _routed_lora_output(
+                        H, B, Base, Slots, Count, Scale, Y, start, n, e, bm, bn, rank, relu_squared, None, None
+                    )
 
     return kernel
 

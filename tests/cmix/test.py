@@ -715,6 +715,20 @@ def test_routed_lora_epilogue_preserves_sub_ulp_updates(stream):
         assert torch.equal(got, want)
 
 
+@pytest.mark.parametrize("experts, rows", [(224, 4), (8, 256), (224, 257), (257, 4)])
+def test_cmix_grouped_nvfp4_decode_layout(experts, rows):
+    from flashrwkv2 import cmix_grouped_nvfp4_layout
+
+    ids = torch.randint(experts, (rows,), device="cuda", dtype=torch.int32)
+    ids[: min(rows, 17)] = 0
+    padded, indices, scales, slots, groups = cmix_grouped_nvfp4_layout(ids, experts)
+    assert padded[0] == 0
+    assert torch.equal(padded.diff(), (ids.bincount(minlength=experts) + 15) // 16 * 16)
+    assert torch.equal(slots[indices.long()], torch.arange(rows, device="cuda"))
+    assert torch.equal(groups[indices.long() // 16], ids)
+    assert torch.equal(scales, (padded[ids] + 127 * ids) // 128 * 128 + indices - padded[ids])
+
+
 def test_cmix_grouped_nvfp4_ragged_layout():
     from flashrwkv2 import cmix_grouped_nvfp4_layout
     from flashrwkv2.cmix.tilelang import _split_nvfp4_rows, _unpack_nvfp4_rows
@@ -723,7 +737,9 @@ def test_cmix_grouped_nvfp4_ragged_layout():
     ids = torch.tensor([i for i, n in enumerate(counts) for _ in range(n)], device="cuda")
     ptr = torch.tensor([0, *counts], device="cuda").cumsum(0, dtype=torch.int32)
     order = torch.randperm(ids.numel(), device="cuda")
-    padded, rows, scales, paired = cmix_grouped_nvfp4_layout(ids, ptr, order)
+    padded, rows, scales, slots, groups = cmix_grouped_nvfp4_layout(ids, ptr, order)
+    block = 16
+    assert torch.equal(slots[rows.long()].long(), torch.arange(ids.numel(), device="cuda"))
     offset = 0
     for i, n in enumerate(counts):
         assert padded[i] == offset
@@ -731,21 +747,68 @@ def test_cmix_grouped_nvfp4_ragged_layout():
         local = torch.arange(n, device="cuda")
         assert torch.equal(rows[selected], offset + local)
         assert torch.equal(scales[selected], (offset + 127 * i) // 128 * 128 + local)
-        assert torch.equal(paired[selected], (2 * offset + 127 * i) // 128 * 128 + 2 * local)
-        offset += (n + 3) // 4 * 4
+        assert (groups[rows[selected] // block] == i).all()
+        offset += (n + block - 1) // block * block
+    assert padded[-1] == offset
 
     up = torch.randn((ids.numel(), 128), device="cuda")
     act = (up + 2**-15).relu().square()
-    parts = _split_nvfp4_rows(128)(act, up)
-    assert torch.equal(parts[::2], up.relu().square().bfloat16())
-    assert torch.equal(parts[1::2], (act - up.relu().square()).bfloat16())
-    buf = torch.empty((2 * offset, 128), device="cuda", dtype=torch.bfloat16)
-    buf.view(offset, 2, 128)[rows.long()] = parts.view(-1, 2, 128)
-    scale = torch.randn(2 * ids.numel(), device="cuda")
-    adapter = torch.randn_like(up) * 1e-6
-    actual = _unpack_nvfp4_rows(128, 1, 2, True)(buf, scale, rows, adapter)
-    ref = parts.float() * scale[:, None]
-    assert torch.equal(actual, ref[::2] + ref[1::2] + adapter)
+    frozen, high, low = _split_nvfp4_rows(128)(act, up)
+    base = up.relu().square()
+    assert torch.equal(frozen, base.bfloat16())
+    assert torch.equal(high, (act - base).bfloat16())
+    assert torch.equal(low, (act - base - high).bfloat16())
+    buf = torch.empty((offset, 128), device="cuda", dtype=torch.bfloat16)
+    buf[rows.long()] = frozen
+    scale = torch.randn(ids.numel(), device="cuda")
+    actual = _unpack_nvfp4_rows(128, 1, "float32", False)(buf, scale, rows, up[:0])
+    for dtype in (torch.float32, torch.bfloat16):
+        adapter = torch.randn_like(up, dtype=dtype)
+        unpack = _unpack_nvfp4_rows(128, 1, str(dtype).split(".")[-1], True)
+        assert torch.equal(unpack(buf, scale, rows, adapter), actual.to(dtype) + adapter)
+    assert torch.equal(actual, frozen.float() * scale[:, None])
+
+
+@pytest.mark.parametrize("rank", [0, 8, 17])
+def test_cmix_grouped_nvfp4_down(rank, monkeypatch):
+    from flashrwkv2 import cmix_grouped_nvfp4_down, cmix_grouped_nvfp4_layout, cmix_grouped_nvfp4_mm
+
+    if torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("Requires SM12x block-scaled MMA")
+    pytest.importorskip("flashinfer")
+    monkeypatch.setattr(torch.backends.cuda.matmul, "fp32_precision", "ieee")
+    torch.manual_seed(1229)
+    e, n, k = 5, 256, 128
+    ids = torch.tensor([0, 1, 3, 4, 1, 0] + [3] * 17, device="cuda", dtype=torch.int32)
+    codes = torch.randint(16, (e, n, k), device="cuda", dtype=torch.uint8)
+    w = codes[..., ::2] | (codes[..., 1::2] << 4)
+    scales = torch.rand(e, n, k // 16, device="cuda").to(torch.float8_e4m3fn)
+    swizzled = scales.view(e, -1, 4, 32, k // 64, 4).permute(0, 1, 4, 3, 2, 5)
+    alpha = torch.rand(e, device="cuda") / k**0.5
+    packed = w, swizzled.contiguous().view(torch.uint8).view(e, n, -1), alpha
+    layout = cmix_grouped_nvfp4_layout(ids, e)
+    up = torch.randn(ids.numel(), k, device="cuda")
+    base = up.relu().square()
+    x = (up + 1e-5 * torch.randn_like(up)).relu().square()
+    h = torch.randn(ids.numel(), rank, device="cuda") * 1e-5 if rank else None
+    b = _bf16((e, n, rank), 0.1) if rank else None
+    frozen = cmix_grouped_nvfp4_mm(base, packed, *layout)
+    # Exercise direct decode and compare against the grouped GEMM on identical rows.
+    small = cmix_grouped_nvfp4_layout(ids[:4], e)
+    direct = cmix_grouped_nvfp4_mm(base[:4], packed, *small)
+    assert torch.equal(direct, frozen[:4])
+    actual = cmix_grouped_nvfp4_down(x, up, packed, layout, h, b, 0.37)
+    assert torch.equal(cmix_grouped_nvfp4_down(base, up, packed, layout, None, None, 1.0), frozen)
+    values = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device="cuda")
+    decoded = torch.cat((values, -values))[codes.long()] * scales.float().repeat_interleave(16, -1)
+    expected = torch.empty_like(frozen)
+    for i in range(e):
+        rows = ids == i
+        expected[rows] = (x[rows] - base[rows]) @ decoded[i].T * alpha[i]
+        if rank:
+            expected[rows] += h[rows] @ b[i].float().T * 0.37
+    torch.testing.assert_close(actual, frozen + expected, rtol=2e-7, atol=5e-9)
+    assert torch.nn.functional.cosine_similarity((actual - frozen).flatten(), expected.flatten(), dim=0) > 0.99999
 
 
 def test_routed_lora_fp32_stream_layer_norm():
