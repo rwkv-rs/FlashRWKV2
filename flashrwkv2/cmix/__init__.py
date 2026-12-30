@@ -190,14 +190,16 @@ def pretrain_cmix_deepembed_rosa_bf16(
     rosa_proj: torch.Tensor | None = None,
     residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply RWKV-7S DeepEmbed + ROSA (+ optional shared/residual) with BF16 rounding at each boundary."""
+    """Apply DeepEmbed and ROSA. FP32 routes stay wide through the residual addition."""
     shape = routed_out.shape
     if routed_out.ndim not in (2, 3) or shape[-1] == 0:
         raise ValueError("routed_out must have shape [B,T,C] or [N,C] with positive C")
     for tensor in (routed_out, shared_out, normed, residual):
         if tensor is not None and (tensor.shape != shape or not tensor.is_contiguous()):
             raise ValueError("CMix epilogue activations must be contiguous and match routed_out")
-    for tensor in (routed_out, shared_out, normed, s_emb, s1, s2, s0, rosa_emb, rosa_proj, residual):
+    if not routed_out.is_cuda or routed_out.dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError("routed_out must be CUDA bfloat16 or float32")
+    for tensor in (shared_out, normed, s_emb, s1, s2, s0, rosa_emb, rosa_proj, residual):
         if tensor is not None and (
             tensor.device != routed_out.device or not tensor.is_cuda or tensor.dtype != torch.bfloat16
         ):
@@ -230,7 +232,7 @@ def pretrain_cmix_deepembed_rosa_bf16(
         if rosa_emb.ndim != 2 or rosa_emb.numel() == 0 or rosa_proj.shape != (channels, rosa_emb.shape[1]):
             raise ValueError("ROSA requires rosa_emb [V,D] and rosa_proj [C,D] with positive V and D")
     if shared_out is None and normed is None and rosa_tokens is None and residual is None:
-        return routed_out.clone()
+        return routed_out.to(torch.bfloat16, copy=True)
 
     from .tilelang import deepembed_rosa
 
@@ -331,17 +333,21 @@ def infer_cmix_routed_lora_nvfp4(
     relu_squared: bool,
     fp32_output: bool = False,
     x_low: torch.Tensor | None = None,
-) -> torch.Tensor:
+    split_output: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Project the high and optional low BF16 parts with one NVFP4 weight load.
 
     x_low corrects only the frozen base. LoRA uses x for its BF16 A projection.
     fp32_output retains the sum through ReLU² or the subsequent route reduction.
+    split_output writes ReLU² directly as a pair of BF16 tensors for the next projection.
     """
     from .tilelang import routed_lora
 
     slots, outputs = _check_routed_lora(
         x, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, scaling, relu_squared,
     )
+    if split_output and (not relu_squared or fp32_output):
+        raise ValueError("split_output requires relu_squared=True and fp32_output=False")
     if x_low is not None:
         _check_moe_tensor("x_low", x_low, x, x.shape, check_alignment=False)
     experts, _, channels = a.shape
@@ -352,10 +358,11 @@ def infer_cmix_routed_lora_nvfp4(
     _check_moe_tensor("weight_scale", weight_scale, x, scale_shape, (torch.float8_e4m3fn,))
     _check_moe_tensor("weight_global_scale", weight_global_scale, x, (experts,), (torch.float32,))
     if not slots:
-        return x.new_empty((0, outputs), dtype=torch.float32 if fp32_output else x.dtype)
+        empty = x.new_empty((0, outputs), dtype=torch.float32 if fp32_output else x.dtype)
+        return (empty, torch.empty_like(empty)) if split_output else empty
     return routed_lora(
         x, weight, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, float(scaling), relu_squared,
-        weight_scale, weight_global_scale, fp32_output=fp32_output, x_low=x_low,
+        weight_scale, weight_global_scale, fp32_output=fp32_output, x_low=x_low, split_output=split_output,
     )
 
 
@@ -538,7 +545,7 @@ def infer_cmix_deepembed_rosa_forward_varlen(
     if not isinstance(routed_out, torch.Tensor) or routed_out.ndim != 2 or routed_out.numel() == 0:
         raise ValueError("routed_out must have nonempty packed shape [N,C]")
     rows, channels = routed_out.shape
-    _check_moe_tensor("routed_out", routed_out, routed_out, (rows, channels))
+    _check_moe_tensor("routed_out", routed_out, routed_out, (rows, channels), (torch.bfloat16, torch.float32))
     for name, tensor in (("shared_out", shared_out), ("residual", residual)):
         if tensor is not None:
             _check_moe_tensor(name, tensor, routed_out, (rows, channels))
@@ -568,7 +575,7 @@ def infer_cmix_deepembed_rosa_forward_varlen(
         _check_moe_tensor("rosa_emb", rosa_emb, routed_out, rosa_emb.shape)
         _check_moe_tensor("rosa_proj", rosa_proj, routed_out, (channels, rosa_emb.shape[1]))
     if shared_out is None and normed is None and rosa_tokens is None and residual is None:
-        return routed_out.clone()
+        return routed_out.to(torch.bfloat16, copy=True)
     return deepembed_rosa(routed_out, shared_out, *deepembed, *rosa, residual)
 
 

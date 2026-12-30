@@ -428,7 +428,7 @@ def _routed_lora_a(channels, rank, block_size, top_k):
 
 
 @T.macro
-def _routed_lora_output(H, B, Base, Slots, Count, Scale, Y, start, n, e, bm, bn, rank, relu_squared, global_scale):
+def _routed_lora_output(H, B, Base, Slots, Count, Scale, Y, start, n, e, bm, bn, rank, relu_squared, global_scale, tail):
     slots, outputs = Y.shape
     br = 16 if rank <= 16 else _MMA_K
     hs = T.alloc_shared((bm, br), T.bfloat16)
@@ -445,11 +445,15 @@ def _routed_lora_output(H, B, Base, Slots, Count, Scale, Y, start, n, e, bm, bn,
         if slot < slots and col < outputs:
             delta = T.ieee_mul(acc[i, j], Scale)
             base = Base[slot, col] if global_scale is None else T.ieee_mul(Base[i, j], global_scale)
-            y = T.cast(T.ieee_add(base, delta), Y.dtype)
+            y = T.cast(T.ieee_add(base, delta), T.float32 if tail is not None else Y.dtype)
             if relu_squared:
                 value = T.cast(y, T.float32)
                 positive = T.if_then_else(value < 0.0, 0.0, value)
-                Y[slot, col] = T.cast(positive * positive, Y.dtype)
+                activated = positive * positive
+                high = T.cast(activated, Y.dtype)
+                Y[slot, col] = high
+                if tail is not None:
+                    tail[slot, col] = T.cast(T.ieee_add(activated, -T.cast(high, T.float32)), T.bfloat16)
             else:
                 Y[slot, col] = y
 
@@ -475,17 +479,17 @@ def _routed_lora_b(outputs, rank, block_size, relu_squared, out_dtype):
             start, n = tile // tiles * bm, tile % tiles * bn
             if start < Count[0]:
                 e = Expert[start // block_size]
-                _routed_lora_output(H, B, Base, Slots, Count, Scale, Y, start, n, e, bm, bn, rank, relu_squared, None)
+                _routed_lora_output(H, B, Base, Slots, Count, Scale, Y, start, n, e, bm, bn, rank, relu_squared, None, None)
 
     return kernel
 
 
 @tilelang.jit(pass_configs=_PASSES)
-def _routed_lora_nvfp4(channels, outputs, rank, block_size, top_k, relu_squared, small, out_dtype, split):
+def _routed_lora_nvfp4(channels, outputs, rank, block_size, top_k, relu_squared, small, out_dtype, split, split_output):
     rows, slots, experts, capacity, blocks = T.dynamic("rows, slots, experts, capacity, blocks")
     bm = block_size
     bn = 32 if small else (64 if outputs % 128 else 128)
-    bk = 128 if channels % 128 == 0 else 64
+    bk = 256 if small and top_k > 1 and channels % 256 == 0 else (128 if channels % 128 == 0 else 64)
     threads = 128 if small else 256
     tiles = outputs // bn
 
@@ -503,6 +507,7 @@ def _routed_lora_nvfp4(channels, outputs, rank, block_size, top_k, relu_squared,
         Count: T.Tensor((1,), T.int32),
         Scale: T.float32,
         Y: T.Tensor((slots, outputs), out_dtype),
+        Tail: T.Tensor((slots, outputs) if split_output else (0,), T.bfloat16),
     ):
         with T.Kernel(T.min(T.ceildiv(capacity, bm), slots) * tiles, threads=threads) as tile:
             start, n = tile // tiles * bm, tile % tiles * bn
@@ -539,14 +544,14 @@ def _routed_lora_nvfp4(channels, outputs, rank, block_size, top_k, relu_squared,
                 if split:
                     for i, j in T.Parallel(bm, bn):
                         base[i, j] = T.ieee_add(base[i, j], correction[i, j])
-                _routed_lora_output(H, B, base, Slots, Count, Scale, Y, start, n, e, bm, bn, rank, relu_squared, Global[e])
+                _routed_lora_output(H, B, base, Slots, Count, Scale, Y, start, n, e, bm, bn, rank, relu_squared, Global[e], Tail if split_output else None)
 
     return kernel
 
 
 def routed_lora(
     x, base, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, scaling, relu_squared,
-    weight_scale=None, weight_global_scale=None, *, fp32_output=False, x_low=None,
+    weight_scale=None, weight_global_scale=None, *, fp32_output=False, x_low=None, split_output=False,
 ):
     rank, outputs = a.shape[1], b.shape[1]
     h = x.new_empty((sorted_slots.numel(), rank))
@@ -559,16 +564,22 @@ def routed_lora(
         _routed_lora_b(outputs, rank, block_size, relu_squared, out_dtype)(h, _aligned(b), _aligned(base), *metadata, scaling, out)
     else:
         small = x.shape[0] * top_k <= 128
-        _routed_lora_nvfp4(x.shape[1], outputs, rank, block_size, top_k, relu_squared, small, out_dtype, x_low is not None)(
-            x, x.new_empty(0) if x_low is None else _aligned(x_low), _aligned(base), _aligned(weight_scale), weight_global_scale, h, _aligned(b), *metadata, scaling, out,
+        tail = torch.empty_like(out) if split_output else x.new_empty(0)
+        _routed_lora_nvfp4(
+            x.shape[1], outputs, rank, block_size, top_k, relu_squared, small, out_dtype, x_low is not None, split_output,
+        )(
+            x, x.new_empty(0) if x_low is None else _aligned(x_low), _aligned(base), _aligned(weight_scale),
+            weight_global_scale, h, _aligned(b), *metadata, scaling, out, tail,
         )
+        if split_output:
+            return out, tail
     return out
 
 
 def _scale_grad(routed, shared, dy, has_shared, row, col):
     base = T.cast(routed[row, col], T.float32)
     if has_shared:
-        base = T.cast(T.cast(T.ieee_add(base, T.cast(shared[row, col], T.float32)), T.bfloat16), T.float32)
+        base = T.cast(T.cast(T.ieee_add(base, T.cast(shared[row, col], T.float32)), routed.dtype), T.float32)
     return T.cast(T.ieee_mul(T.cast(dy[row, col], T.float32), base), T.bfloat16)
 
 
@@ -626,7 +637,7 @@ def _deepembed_lookup(rank, vocab, id_dtype, backward=False, need_dp=False, need
 
 
 @tilelang.jit(pass_configs=_PASSES)
-def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, backward=False, small=False, scalar_rosa=False):
+def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, backward=False, small=False, scalar_rosa=False, wide_routes=False):
     rows = T.dynamic("rows")
     # Narrow the output tile for decode without changing the K sequence.
     wide = channels % 128 == 0 and not small
@@ -634,10 +645,11 @@ def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, ba
     block_n, block_k = (32 if small else 128 if wide else 64), _MMA_K
     policy = T.GemmWarpPolicy.Square if wide else T.GemmWarpPolicy.FullCol
     row_shape = (rows, channels)
+    route_type = T.float32 if wide_routes else T.bfloat16
 
     @T.prim_func
     def cmix_epilogue(
-        Routed: T.Tensor(row_shape if not backward else (0,), T.bfloat16),
+        Routed: T.Tensor(row_shape if not backward else (0,), route_type if not backward else T.bfloat16),
         Shared: T.Tensor(row_shape if has_shared else (0,), T.bfloat16),
         SS: T.Tensor((rows, rank) if rank else (0,), T.bfloat16),
         S2: T.Tensor((rank, channels) if rank else (0,), T.bfloat16),
@@ -647,7 +659,7 @@ def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, ba
         RosaProj: T.Tensor((channels, rosa_dim) if rosa_dim else (0,), T.bfloat16),
         Res: T.Tensor(row_shape if has_res else (0,), T.bfloat16),
         DY: T.Tensor(row_shape if backward else (0,), T.bfloat16),
-        Y: T.Tensor(row_shape, T.bfloat16),
+        Y: T.Tensor(row_shape, route_type if backward else T.bfloat16),
     ):
         with T.Kernel(T.ceildiv(rows, block_m) * T.ceildiv(channels, block_n), threads=128) as tile:
             bm, bn = tile // T.ceildiv(channels, block_n), tile % T.ceildiv(channels, block_n)
@@ -695,7 +707,7 @@ def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, ba
                         T.gemm(embedding, projection, rosa, transpose_B=True, policy=policy)
             # Load and store contiguous tiles separately from the math so
             # TileLang can vectorize global memory accesses.
-            output_values = T.alloc_fragment((block_m, block_n), T.bfloat16)
+            output_values = T.alloc_fragment((block_m, block_n), route_type)
             if backward:
                 T.copy(DY[bm * block_m, bn * block_n], output_values)
             else:
@@ -710,28 +722,28 @@ def _epilogue(channels, rank, rosa_dim, vocab, id_dtype, has_shared, has_res, ba
                 col = bn * block_n + j
                 value = T.cast(output_values[i, j], T.float32)
                 if has_shared:
-                    value = T.cast(T.cast(T.ieee_add(value, T.cast(shared_values[i, j], T.float32)), T.bfloat16), T.float32)
+                    value = T.cast(T.cast(T.ieee_add(value, T.cast(shared_values[i, j], T.float32)), route_type), T.float32)
                 if rank:
                     projected = T.cast(T.cast(scale[i, j], T.bfloat16), T.float32)
                     bias = T.if_then_else(col < channels, T.cast(S0[col], T.float32), 0.0)
                     biased = T.cast(T.ieee_add(projected, bias), T.bfloat16)
-                    value = T.cast(T.cast(T.ieee_mul(value, T.cast(biased, T.float32)), T.bfloat16), T.float32)
+                    value = T.cast(T.cast(T.ieee_mul(value, T.cast(biased, T.float32)), route_type), T.float32)
                 if rosa_dim:
                     token = ids[i]
                     delta = T.if_then_else(
                         token >= 0 and token < vocab, T.cast(T.cast(rosa[i, j], T.bfloat16), T.float32), 0.0
                     )
-                    value = T.cast(T.cast(T.ieee_add(value, delta), T.bfloat16), T.float32)
+                    value = T.cast(T.cast(T.ieee_add(value, delta), route_type), T.float32)
                 if has_res:
                     value = T.ieee_add(value, T.cast(res_values[i, j], T.float32))
-                output_values[i, j] = T.cast(value, T.bfloat16)
+                output_values[i, j] = T.cast(value, route_type)
             T.copy(output_values, Y[bm * block_m, bn * block_n])
 
     return cmix_epilogue
 
 
 @tilelang.jit(pass_configs=_PASSES)
-def _epilogue_weight_vjp(channels, features, vocab, id_dtype, has_shared, need_bias, aligned_rows):
+def _epilogue_weight_vjp(channels, features, vocab, id_dtype, has_shared, need_bias, aligned_rows, wide_routes=False):
     """Recompute elementwise operands as row-major tiles before the transposed MMA."""
     rows = T.dynamic("rows")
     rosa = vocab > 0
@@ -751,7 +763,7 @@ def _epilogue_weight_vjp(channels, features, vocab, id_dtype, has_shared, need_b
     @T.prim_func
     def cmix_weight_vjp(
         DY: T.Tensor((rows, channels), T.bfloat16),
-        Routed: T.Tensor((0,) if rosa else (rows, channels), T.bfloat16),
+        Routed: T.Tensor((0,) if rosa else (rows, channels), T.float32 if wide_routes else T.bfloat16),
         Shared: T.Tensor((rows, channels) if has_shared else (0,), T.bfloat16),
         IDs: T.Tensor((rows,) if rosa else (0,), id_dtype),
         Projected: T.Tensor((rows, features), T.bfloat16),
@@ -829,14 +841,14 @@ def _epilogue_weight_vjp(channels, features, vocab, id_dtype, has_shared, need_b
 
 
 @tilelang.jit(pass_configs=_PASSES)
-def _epilogue_input_vjp(channels, rank, has_shared):
+def _epilogue_input_vjp(channels, rank, has_shared, wide_routes):
     rows = T.dynamic("rows")
     block_m, block_n, copy_k = 64, 16, 64
 
     @T.prim_func
     def cmix_input_vjp(
         DY: T.Tensor((rows, channels), T.bfloat16),
-        Routed: T.Tensor((rows, channels), T.bfloat16),
+        Routed: T.Tensor((rows, channels), T.float32 if wide_routes else T.bfloat16),
         Shared: T.Tensor((rows, channels) if has_shared else (0,), T.bfloat16),
         Weight: T.Tensor((rank, channels), T.bfloat16),
         Out: T.Tensor((rows, rank), T.bfloat16),
@@ -906,13 +918,13 @@ def _rosa_embedding_vjp(features, vocab, id_dtype):
 
 
 @tilelang.jit(pass_configs=_PASSES)
-def _epilogue_bias_vjp(channels, has_shared):
+def _epilogue_bias_vjp(channels, has_shared, wide_routes):
     rows = T.dynamic("rows")
     block_c = 64
 
     @T.prim_func
     def cmix_bias_vjp(
-        Routed: T.Tensor((rows, channels), T.bfloat16),
+        Routed: T.Tensor((rows, channels), T.float32 if wide_routes else T.bfloat16),
         Shared: T.Tensor((rows, channels) if has_shared else (0,), T.bfloat16),
         DY: T.Tensor((rows, channels), T.bfloat16),
         Partial: T.Tensor((T.ceildiv(rows, _BIAS_ROWS), channels), T.float32),
@@ -953,12 +965,12 @@ def _deepembed_projection_config(rows, channels, rank):
 def _forward(routed, shared, normed, ids, s_emb, s1, s2, s0, rosa_ids, rosa_emb, rosa_proj, res):
     rows = _rows(routed)
     rank = 0 if s1 is None else s1.shape[1]
-    empty = rows.new_empty(0)
-    p, ss = rows.new_empty(0), rows.new_empty(0)
+    empty = rows.new_empty(0, dtype=torch.bfloat16)
+    p, ss = empty.new_empty(0), empty.new_empty(0)
     if rows.shape[0] == 0:
         if rank:
-            p, ss = rows.new_empty((0, rank)), rows.new_empty((0, rank))
-        return routed.clone(), p, ss
+            p, ss = empty.new_empty((0, rank)), empty.new_empty((0, rank))
+        return torch.empty_like(routed, dtype=torch.bfloat16), p, ss
     if rank:
         normed_rows = _rows(normed)
         p = _linear_forward(
@@ -972,10 +984,10 @@ def _forward(routed, shared, normed, ids, s_emb, s1, s2, s0, rosa_ids, rosa_emb,
         )
     rosa_dim = 0 if rosa_emb is None else rosa_emb.shape[1]
     vocab = 0 if rosa_emb is None else rosa_emb.shape[0]
-    y = torch.empty_like(rows)
+    y = torch.empty_like(rows, dtype=torch.bfloat16)
     _epilogue(
         rows.shape[1], rank, rosa_dim, vocab, _id_dtype(rosa_ids), shared is not None, res is not None,
-        small=rows.shape[0] <= 32, scalar_rosa=rosa_emb is not None and rosa_emb.data_ptr() % 16 != 0,
+        wide_routes=rows.dtype == torch.float32, small=rows.shape[0] <= 32, scalar_rosa=rosa_emb is not None and rosa_emb.data_ptr() % 16 != 0,
     )(
         rows, empty if shared is None else _rows(shared), ss,
         empty if s2 is None else _kernel_input(s2), empty if s0 is None else _kernel_input(s0),
@@ -1015,13 +1027,14 @@ def _vjp(dy, saved, needed):
         need_dss = need_dp or needed[4]
         need_dscale = need_dss or needed[6] or needed[7]
         need_drouted = needed[0] or needed[1]
+        wide_routes = routed.dtype == torch.float32
         rows = _rows(routed) if need_dscale else empty
         has_shared = shared is not None
         shared_rows = _rows(shared) if has_shared and need_dscale else empty
         weight = _kernel_input(s2) if need_drouted or need_dss else empty
         if need_drouted:
-            drouted = torch.empty_like(dy)
-            _epilogue(channels, rank, 0, 0, "int32", False, False, True)(
+            drouted = torch.empty_like(dy, dtype=routed.dtype)
+            _epilogue(channels, rank, 0, 0, "int32", False, False, True, wide_routes=wide_routes)(
                 empty, empty, ss, weight, _kernel_input(s0), empty_ids, empty, empty, empty, dy, drouted,
             )
             drouted = drouted.view_as(routed)
@@ -1033,17 +1046,17 @@ def _vjp(dy, saved, needed):
             d_s2 = s2.new_empty(s2.shape)
             _epilogue_weight_vjp(
                 channels, rank, 0, "int32", has_shared, needed[7],
-                dy.shape[0] % _WEIGHT_COPY_ROWS == 0,
+                dy.shape[0] % _WEIGHT_COPY_ROWS == 0, wide_routes,
             )(
                 dy, rows, shared_rows, empty_ids, ss, d_s2, partial,
             )
         if needed[7]:
             if not needed[6]:
-                _epilogue_bias_vjp(channels, has_shared)(rows, shared_rows, dy, partial)
+                _epilogue_bias_vjp(channels, has_shared, wide_routes)(rows, shared_rows, dy, partial)
             d_s0 = sum_partials(partial)
         if need_dss:
             dss = torch.empty_like(ss)
-            _epilogue_input_vjp(channels, rank, has_shared)(dy, rows, shared_rows, weight, dss)
+            _epilogue_input_vjp(channels, rank, has_shared, wide_routes)(dy, rows, shared_rows, weight, dss)
             dp = torch.empty_like(p) if need_dp else empty
             emb_shape = (s_emb.shape[0], rank, rank)
             emb = s_emb.contiguous().view(emb_shape) if need_dp else empty
@@ -1145,7 +1158,8 @@ def _compiled_epilogue(
 @_compiled_epilogue.register_fake
 def _compiled_epilogue_fake(routed, shared, normed, ids, s_emb, s1, s2, s0, rosa_ids, rosa_emb, rosa_proj, res):
     features = (0,) if s1 is None else (routed.numel() // routed.shape[-1], s1.shape[1])
-    return torch.empty_like(routed), routed.new_empty(features), routed.new_empty(features)
+    y = torch.empty_like(routed, dtype=torch.bfloat16)
+    return y, y.new_empty(features), y.new_empty(features)
 
 
 def _compiled_epilogue_context(ctx, inputs, output):

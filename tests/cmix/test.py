@@ -602,7 +602,7 @@ def _epilogue_reference(routed, *, fp32=True, **inputs):
 
     out = routed.flatten(0, -2)
     if "shared_out" in inputs:
-        out = (compute(out) + compute(inputs["shared_out"].flatten(0, -2))).bfloat16()
+        out = (compute(out) + compute(inputs["shared_out"].flatten(0, -2))).to(routed.dtype)
     if "s_emb" in inputs:
         normed, ids, embedding, s1, s2, s0 = (
             inputs[name] for name in ("normed", "input_ids", "s_emb", "s1", "s2", "s0")
@@ -613,13 +613,13 @@ def _epilogue_reference(routed, *, fp32=True, **inputs):
         matrices = compute(embedding).view(-1, rank, rank)[ids.flatten().long()].bfloat16()
         ss = torch.bmm(compute(p[:, None]), compute(matrices)).squeeze(1).bfloat16()
         scale = ((compute(ss) @ compute(s2)).bfloat16() + s0).bfloat16()
-        out = (compute(out) * compute(scale)).bfloat16()
+        out = (compute(out) * compute(scale)).to(routed.dtype)
     if "rosa_emb" in inputs:
         ids, embedding, proj = (inputs[name] for name in ("rosa_tokens", "rosa_emb", "rosa_proj"))
         ids = ids.flatten().long()
         features = compute(embedding)[ids.clamp_min(0)].bfloat16()
         rosa = (compute(features) @ compute(proj.t())).bfloat16()
-        out = (compute(out) + compute(rosa.masked_fill(ids[:, None] < 0, 0))).bfloat16()
+        out = (compute(out) + compute(rosa.masked_fill(ids[:, None] < 0, 0))).to(routed.dtype)
     if "residual" in inputs:
         out = (compute(out) + compute(inputs["residual"].flatten(0, -2))).bfloat16()
     return out.view_as(routed) if inputs else routed.clone()
@@ -693,6 +693,24 @@ def test_pretrain_cmix_deepembed_rosa_matches_reference(shape, mode, dtype, matr
         assert torch.equal(actual, expected)
         for got, want in zip(torch.autograd.grad(actual, leaves, dy), expected_grads, strict=True):
             assert torch.equal(got, want)
+
+
+def test_routed_lora_epilogue_preserves_sub_ulp_updates():
+    from flashrwkv2 import infer_cmix_deepembed_rosa_forward_varlen, pretrain_cmix_deepembed_rosa_bf16
+
+    torch.manual_seed(11)
+    shape = (6, 64)
+    routed = (_binary_grid(shape).float() + 2**-13).requires_grad_()
+    inputs = _epilogue_inputs(shape, "all", torch.int32, True)
+    leaves = [routed, *(t for t in inputs.values() if t.requires_grad)]
+    expected = _epilogue_reference(routed, **inputs)
+    assert not torch.equal(expected, _epilogue_reference(routed.bfloat16(), **inputs))
+    actual = pretrain_cmix_deepembed_rosa_bf16(routed, **inputs)
+    assert torch.equal(actual, expected)
+    assert torch.equal(infer_cmix_deepembed_rosa_forward_varlen(routed, **inputs), expected)
+    dy = _binary_grid(shape, step=1 / 4)
+    for got, want in zip(torch.autograd.grad(actual, leaves, dy), torch.autograd.grad(expected, leaves, dy), strict=True):
+        assert torch.equal(got, want)
 
 
 def test_pretrain_cmix_deepembed_rosa_checks_optional_groups_and_shapes():
@@ -1003,6 +1021,13 @@ def test_infer_cmix_routed_lora(block_size, top_k, rank, nvfp4_shape, fp32_outpu
         matmul.allow_bf16_reduced_precision_reduction = (False, False)
         expected = route_and_reference(experts)
         actual = run()
+        if up and nvfp4_shape and fp32_output:
+            high, low = infer_cmix_routed_lora_nvfp4(
+                x, weight, swizzled, global_scale, a, b, sorted_slots, block_expert, num_post_pad,
+                block_size=block_size, top_k=top_k, scaling=scaling, relu_squared=True, split_output=True,
+            )
+            assert torch.equal(high, expected.bfloat16())
+            assert torch.equal(low, (expected - high).bfloat16())
         assert actual.dtype == out_dtype and not actual.requires_grad
         assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 

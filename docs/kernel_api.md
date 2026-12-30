@@ -599,11 +599,13 @@ With `fp32_output=True` the addition, optional ReLU² and output stay in FP32. T
 infer_cmix_routed_lora_nvfp4(
     x, weight, weight_scale, weight_global_scale, a, b, sorted_slots, block_expert, num_post_pad,
     *, block_size: int, top_k: int, scaling: float, relu_squared: bool,
-    fp32_output: bool = False, x_low: torch.Tensor | None = None,
-) -> torch.Tensor
+    fp32_output: bool = False, x_low: torch.Tensor | None = None, split_output: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 ```
 
 Computes the base projection directly from packed NVFP4 weights. Use the same inputs, routing, BF16 output order, activation and graph capture conventions as [routed expert LoRA](#infer_cmix_routed_lora_bf16), with `block_size` 16 or 32 and both `N` and `K` divisible by 64. The optional contiguous BF16 `x_low` has the same shape and device as `x`. The kernel projects both parts with the same decoded weight, adds the two FP32 accumulators before global scaling, and uses only `x` for LoRA. For the down projection pass `x = activated.bfloat16()` and `x_low = (activated - x).bfloat16()`.
+
+With `relu_squared=True`, `split_output=True` returns the BF16 pair directly from the activation epilogue. It is mutually exclusive with `fp32_output=True`.
 
 Three contiguous CUDA tensors on the same device as `x` replace `base`.
 
@@ -647,7 +649,7 @@ infer_cmix_deepembed_rosa_forward_varlen(
 )
 ```
 
-Starts from BF16 `routed_out [N, C]` and adds optional BF16 `shared_out [N, C]`. It applies the DeepEmbed multiplier, adds the ROSA projection, then adds optional BF16 `residual [N, C]`. Each stage preserves the BF16 rounding of the RWKV-7S forward pass. The operator returns a new BF16 tensor of shape `[N, C]`.
+Starts from BF16 or FP32 `routed_out [N, C]` and adds optional BF16 `shared_out [N, C]`. It applies the DeepEmbed multiplier, adds the ROSA projection, then adds optional BF16 `residual [N, C]`. BF16 routes preserve per-stage rounding. FP32 routes use FP32 arithmetic through the residual addition. The operator returns a new BF16 tensor of shape `[N, C]`.
 
 | Optional group | Inputs |
 | --- | --- |
@@ -1043,7 +1045,7 @@ pretrain_cmix_deepembed_rosa_bf16(
 ) -> torch.Tensor
 ```
 
-Applies the RWKV-7S ChannelMix epilogue to routed expert output and optionally shared expert output. Activations and weights are CUDA BF16 on the same device. `routed_out`, `shared_out`, `normed`, and `residual` are contiguous and use the same `[B, T, C]` or `[N, C]` shape. Supply each optional group in full.
+Applies the RWKV-7S ChannelMix epilogue to routed expert output and optionally shared expert output. Activations and weights are CUDA BF16 on the same device except that `routed_out` also accepts FP32. `routed_out`, `shared_out`, `normed`, and `residual` are contiguous and use the same `[B, T, C]` or `[N, C]` shape. Supply each optional group in full.
 
 | Group | Inputs |
 | --- | --- |
@@ -1052,7 +1054,7 @@ Applies the RWKV-7S ChannelMix epilogue to routed expert output and optionally s
 
 Both ID tensors are CUDA `int32` or `int64` with shape `[B, T]` or `[N]`. DeepEmbed requires IDs in `[0, V)`. Negative ROSA IDs contribute zero and nonnegative IDs must be less than `V_rosa`. Backward accumulates contributions from repeated IDs into the same embedding row.
 
-Training, packed prefill and decode share the epilogue. It adds shared output, multiplies by the DeepEmbed scale, adds ROSA, then adds the optional residual. Each projection and each of those arithmetic steps rounds to BF16. DeepEmbed separately rounds the `ss @ s2` projection and the subsequent addition of `s0`. The output is contiguous BF16 matching `routed_out.shape`. With every optional input omitted it returns a differentiable copy. Backward recomputes the base and scale from caller inputs, retaining only the two `[N, R]` DeepEmbed intermediates as extra saved activations.
+Training, packed prefill and decode share the epilogue. It adds shared output, multiplies by the DeepEmbed scale, adds ROSA, then adds the optional residual. The DeepEmbed and ROSA projections use BF16. The routed path keeps the dtype of `routed_out` until the final BF16 store. DeepEmbed separately rounds the `ss @ s2` projection and the subsequent addition of `s0`. The output is contiguous BF16 matching `routed_out.shape`. With every optional input omitted it returns a differentiable copy. Backward recomputes the base and scale from caller inputs, retaining only the two `[N, R]` DeepEmbed intermediates as extra saved activations.
 
 ---
 
