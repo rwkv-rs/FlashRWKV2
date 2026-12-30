@@ -795,8 +795,8 @@ def test_cmix_grouped_nvfp4_ragged_layout():
     assert torch.equal(packed[2], scales)
 
 
-@pytest.mark.parametrize("rank", [0, 8, 17])
-def test_cmix_grouped_lora_down(rank, monkeypatch):
+@pytest.mark.parametrize("rank,k", [(0, 128), (8, 128), (17, 128), (16, 1024), (17, 1024)])
+def test_cmix_grouped_lora_down(rank, k, monkeypatch):
     from flashrwkv2 import cmix_grouped_lora_down, cmix_grouped_nvfp4_layout, cmix_grouped_nvfp4_mm
 
     if torch.cuda.get_device_capability()[0] != 12:
@@ -804,7 +804,7 @@ def test_cmix_grouped_lora_down(rank, monkeypatch):
     pytest.importorskip("flashinfer")
     monkeypatch.setattr(torch.backends.cuda.matmul, "fp32_precision", "ieee")
     torch.manual_seed(1229)
-    e, n, k = 5, 256, 128
+    e, n = 5, 256
     ids = torch.tensor([0, 1, 3, 4, 1, 0] + [3] * 17, device="cuda", dtype=torch.int32)
     codes = torch.randint(16, (e, n, k), device="cuda", dtype=torch.uint8)
     w = codes[..., ::2] | (codes[..., 1::2] << 4)
@@ -824,7 +824,47 @@ def test_cmix_grouped_lora_down(rank, monkeypatch):
     dx = cmix_grouped_nvfp4_mm(base, packed, *layout, out_dtype=torch.bfloat16, adapter=adapter)
     assert torch.equal(dx, (frozen + adapter).bfloat16())
     assert not torch.equal(dx, frozen.bfloat16() + adapter.bfloat16())
-    # Exercise direct decode and compare against the grouped GEMM on identical rows.
+    # Compare sparse batches and direct decode against the packed GEMM.
+    dense_ids = ids.repeat(4)
+    dense = cmix_grouped_nvfp4_mm(base.repeat(4, 1), packed, *cmix_grouped_nvfp4_layout(dense_ids, e))
+    assert torch.equal(frozen, dense[: ids.numel()])
+    if k == 1024:
+        # Cross both dispatch thresholds with different experts and rank rows per token.
+        def check_batches(fanout):
+            batches = (16, 17, 16 * e, 16 * e + 1) if fanout == 1 else (4, 5, 4 * e, 4 * e + 1)
+            inputs = torch.randn(batches[-1], k, device="cuda", dtype=torch.bfloat16)
+            routed = torch.arange(len(inputs) * fanout, device="cuda", dtype=torch.int32) % e
+            factors = torch.randn(len(routed), rank, device="cuda") * 1e-5
+
+            def project(batch, weight=b, h=factors):
+                size = batch * fanout
+                return cmix_grouped_nvfp4_mm(
+                    inputs[:batch], packed, *cmix_grouped_nvfp4_layout(routed[:size], e),
+                    top_k=fanout, up_lora=(h[:size], weight, 0.37),
+                )
+
+            y_ref, parts_ref = project(batches[-1])
+            for batch in batches[:-1]:
+                y, parts = project(batch)
+                size = batch * fanout
+                assert torch.equal(y, y_ref[:size])
+                assert torch.equal(parts[0].bfloat16(), parts_ref[0][:size])
+                assert torch.equal(parts[1], parts_ref[1][:, :size])
+                assert torch.equal(parts[2], parts_ref[2][:size])
+            from flashrwkv2 import cmix_routed_lora_h
+
+            batch = batches[1]
+            padded, _, _, slots, groups = cmix_grouped_nvfp4_layout(routed[: batch * fanout], e)
+            empty_h = cmix_routed_lora_h(
+                inputs[:batch], factors.new_empty((e, 0, k)), slots, groups, padded[-1:], block_size=16, top_k=fanout
+            )
+            assert empty_h.shape == (batch * fanout, 0)
+            empty, _ = project(batch, b[..., :0], empty_h)
+            zeros, _ = project(batch, torch.zeros_like(b))
+            assert torch.equal(empty, zeros)
+
+        check_batches(1)
+        check_batches(4)
     small = cmix_grouped_nvfp4_layout(ids[:4], e)
     direct = cmix_grouped_nvfp4_mm(base[:4], packed, *small)
     assert torch.equal(direct, frozen[:4])
@@ -862,6 +902,37 @@ def test_cmix_grouped_lora_down_fp8_change():
     parts = torch.zeros_like(delta), *_split_lora_change(128)(delta)
     actual = cmix_grouped_lora_down(parts, packed, slots, groups, padded[-1:], 16, None, None, 1.0)
     torch.testing.assert_close(actual, delta, rtol=3e-7, atol=0)
+
+
+@pytest.mark.parametrize("nvfp4", [False, True])
+def test_cmix_grouped_lora_down_accumulates_sub_ulp_tiles(nvfp4):
+    from flashrwkv2 import cmix_grouped_lora_down, cmix_grouped_nvfp4_layout
+    from flashrwkv2.cmix.tilelang import _split_lora_change
+
+    if nvfp4:
+        if torch.cuda.get_device_capability()[0] != 12:
+            pytest.skip("Requires SM12x block-scaled MMA")
+        pytest.importorskip("flashinfer")
+    k, n = 512, 128
+    ids = torch.zeros(2, dtype=torch.int32, device="cuda")
+    padded, _, _, slots, groups = cmix_grouped_nvfp4_layout(ids, 1)
+    # Each K=128 tile after the first contributes exactly one FP32 ULP.
+    # Adding the eight smaller products separately to 1 loses all of them.
+    change = torch.zeros(2, k, device="cuda")
+    change[:, 0] = 1
+    change[:, 128::16] = 2**-26
+    change[1].neg_()
+    if nvfp4:
+        weight = torch.full((1, n, k // 2), 0x22, device="cuda", dtype=torch.uint8)
+        scales = torch.ones(1, n, k // 16, device="cuda").to(torch.float8_e4m3fn).view(torch.uint8)
+    else:
+        weight = torch.ones(1, n, k, device="cuda").to(torch.float8_e4m3fn)
+        scales = None
+    packed = weight, scales, torch.ones(1, device="cuda")
+    parts = torch.zeros_like(change), *_split_lora_change(k)(change)
+    actual = cmix_grouped_lora_down(parts, packed, slots, groups, padded[-1:], 16, None, None, 1.0)
+    expected = change.double().sum(1, keepdim=True).float()
+    assert torch.equal(actual, expected.expand_as(actual))
 
 
 @pytest.mark.parametrize("channels", [127, 128])

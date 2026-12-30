@@ -250,10 +250,22 @@ def _nvfp4_acc_layout(bm, bn):
     )
 
 
-@tilelang.jit(out_idx=[9], pass_configs={"tl.enable_fast_math": False}, compile_flags=["--fmad=false"])
-def _nvfp4_up(K, N, top_k):
-    bm, bn = 16, 64
-    mma = f"rwkv_fp4::accumulate_nvfp4<{K},{bm},{top_k},{K}>"
+@T.macro
+def _relu_squared_change(base, update, y, act, frozen):
+    # Difference of squares without cancellation. Across the ReLU boundary
+    # exactly one square contributes.
+    return T.if_then_else(
+        base > 0 and y > 0,
+        T.ieee_mul(update, T.ieee_add(T.ieee_add(base, base), update)),
+        T.ieee_add(act, -frozen),
+    )
+
+
+@tilelang.jit(out_idx=[12, 13, 14], pass_configs=_PASSES, compile_flags=["--fmad=false"])
+def _nvfp4_up(K, N, top_k, R):
+    bm, bn = 16, 32 if R else 64
+    stride = 512 if R else K
+    mma = f"rwkv_fp4::accumulate_nvfp4<{K},{bm},{top_k},{stride}>"
     acc_layout = _nvfp4_acc_layout(bm, bn)
     rows, E, cap, blocks = T.dynamic("rows,E,cap,blocks")
 
@@ -268,7 +280,12 @@ def _nvfp4_up(K, N, top_k):
         Slots: T.Tensor((cap,), T.int32),
         Expert: T.Tensor((blocks,), T.int32),
         Count: T.Tensor((1,), T.int32),
+        H: T.Tensor((rows * top_k, R), T.float32),
+        B: T.Tensor((E, N, R), T.float32),
+        Scale: T.float32,
         Out: T.Tensor((rows * top_k, N), T.float32),
+        Frozen: T.Tensor((rows * top_k if R else 0, N), T.bfloat16),
+        Change: T.Tensor((rows * top_k if R else 0, N), T.float32),
     ):
         with T.Kernel(blocks * (N // bn), threads=bn * 2, prelude=_NVFP4_MMA) as tile:
             start, n = tile // (N // bn) * bm, tile % (N // bn) * bn
@@ -279,26 +296,68 @@ def _nvfp4_up(K, N, top_k):
                 base = T.alloc_fragment((bm, bn), T.float32)
                 T.annotate_layout({base: acc_layout})
                 T.clear(base)
-                for k in T.unroll(K // 128):
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            mma,
-                            Q.access_ptr("r"),
-                            S.access_ptr("r"),
-                            W.access_ptr("r", offset=(e * N + n) * (K // 2) + k * 64),
-                            SW.access_ptr("r", offset=((e * (N // 128) + n // 128) * (K // 64) + k * 2) * 512),
-                            Slots.access_ptr("r", offset=start),
-                            rows * top_k,
-                            k,
-                            n,
-                            base.access_ptr("rw"),
+                if R:
+                    # Fetch full sectors of neighboring K blocks once per CTA.
+                    # The warp still accumulates the same four 128-wide slices in order.
+                    W4 = T.view(W, (E, N, K), dtype=T.float4_e2m1fn)
+                    packed = T.alloc_shared((bn, 512), T.float4_e2m1fn)
+                    scales = T.alloc_shared((8, 32, 16), T.uint8)
+                    for tile_k in T.Pipelined(K // 512, num_stages=2):
+                        T.copy(W4[e, n : n + bn, tile_k * 512 : (tile_k + 1) * 512], packed)
+                        T.copy(SW[e, n // 128, tile_k * 8 : tile_k * 8 + 8, :, :], scales)
+                        for j in T.unroll(4):
+                            T.evaluate(
+                                T.call_extern(
+                                    "void",
+                                    mma,
+                                    Q.access_ptr("r"),
+                                    S.access_ptr("r"),
+                                    packed.access_ptr("r", offset=j * 128),
+                                    scales.access_ptr("r", offset=j * 1024),
+                                    Slots.access_ptr("r", offset=start),
+                                    rows * top_k,
+                                    tile_k * 4 + j,
+                                    n,
+                                    base.access_ptr("rw"),
+                                )
+                            )
+                else:
+                    for k in T.unroll(K // 128):
+                        T.evaluate(
+                            T.call_extern(
+                                "void",
+                                mma,
+                                Q.access_ptr("r"),
+                                S.access_ptr("r"),
+                                W.access_ptr("r", offset=(e * N + n) * (K // 2) + k * 64),
+                                SW.access_ptr("r", offset=((e * (N // 128) + n // 128) * (K // 64) + k * 2) * 512),
+                                Slots.access_ptr("r", offset=start),
+                                rows * top_k,
+                                k,
+                                n,
+                                base.access_ptr("rw"),
+                            )
                         )
-                    )
+                hi = T.alloc_fragment((bm, bn), T.float32)
+                if R:
+                    T.annotate_layout({hi: acc_layout})
+                    _expand_lora(H, B, Slots, hi, start, n, e, bm, bn, rows * top_k, R)
                 for i, j in T.Parallel(bm, bn):
                     s = Slots[start + i]
                     if s < rows * top_k:
-                        Out[s, n + j] = T.cast(T.cast(base[i, j] * GS[e], T.bfloat16), T.float32) * TS[s // top_k]
+                        u = T.cast(T.cast(base[i, j] * GS[e], T.bfloat16), T.float32) * TS[s // top_k]
+                        if R:
+                            update = T.ieee_mul(hi[i, j], Scale)
+                            y = T.ieee_add(u, update)
+                            v = T.max(y, T.float32(0))
+                            a = T.max(u, T.float32(0))
+                            act = T.ieee_mul(v, v)
+                            frozen = T.ieee_mul(a, a)
+                            Out[s, n + j] = act
+                            Frozen[s, n + j] = frozen
+                            Change[s, n + j] = _relu_squared_change(u, update, y, act, frozen)
+                        else:
+                            Out[s, n + j] = u
 
     return kernel
 
@@ -338,6 +397,16 @@ def _split_lora_change(K):
                 _store_lora_change(x[j], peak[0], Parts, Scale, row, j)
 
     return kernel
+
+
+@T.macro
+def _accumulate_change(xs, weight, accum, bm, bn):
+    # Bound the Tensor Core accumulation chain to one K tile. Fold each
+    # partial into the running FP32 result with round-to-nearest addition.
+    partial = T.alloc_fragment((bm, bn), T.float32)
+    T.gemm(xs, weight, partial, transpose_B=True, policy=T.GemmWarpPolicy.FullCol, clear_accum=True)
+    for i, j in T.Parallel(bm, bn):
+        accum[i, j] = T.ieee_add(accum[i, j], partial[i, j])
 
 
 @tilelang.jit(out_idx=[11], pass_configs=_PASSES, compile_flags=["--fmad=false"])
@@ -395,7 +464,7 @@ def _fp8_lora_down(K, N, R, block_size):
                         wh[i, j] = T.cast(packed[i, j], T.float16)
                     T.gemm(base, wb, a0, transpose_B=True, policy=T.GemmWarpPolicy.FullCol)
                     T.gemm(rem, wb, a1, transpose_B=True, policy=T.GemmWarpPolicy.FullCol)
-                    T.gemm(xs, wh, d0, transpose_B=True, policy=T.GemmWarpPolicy.FullCol)
+                    _accumulate_change(xs, wh, d0, bm, bn)
                     T.gemm(low, wh, d1, transpose_B=True, policy=T.GemmWarpPolicy.FullCol)
                 hi = T.alloc_fragment((bm, bn), T.float32)
                 if R:
@@ -497,7 +566,7 @@ def _nvfp4_lora_down(K, N, R):
                             base.access_ptr("rw"),
                         )
                     )
-                    T.gemm(xs, weights, dhi, transpose_B=True, policy=T.GemmWarpPolicy.FullCol)
+                    _accumulate_change(xs, weights, dhi, bm, bn)
                     T.gemm(low, weights, dlo, transpose_B=True, policy=T.GemmWarpPolicy.FullCol)
                 hi = T.alloc_fragment((bm, bn), T.float32)
                 if R:
@@ -1019,13 +1088,7 @@ def _routed_lora_expand(outputs, rank, block_size, relu_squared, parts, top_k, f
                         if parts:
                             u = T.max(base, T.float32(0))
                             frozen = T.ieee_mul(u, u)
-                            # Difference of squares without cancellation. Across
-                            # the ReLU boundary exactly one square contributes.
-                            delta = T.if_then_else(
-                                base > 0 and y > 0,
-                                T.ieee_mul(update, T.ieee_add(T.ieee_add(base, base), update)),
-                                T.ieee_add(act, -frozen),
-                            )
+                            delta = _relu_squared_change(base, update, y, act, frozen)
                             Frozen[slot, n + j] = frozen
                             if fuse:
                                 change[i, j] = delta

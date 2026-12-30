@@ -392,7 +392,9 @@ def cmix_grouped_nvfp4_mm(
     """Use the same packed per-token NVFP4 GEMM for the up projection and dgrad."""
     from flashinfer.gemm import group_gemm_nvfp4_nt_groupwise
 
-    from .tilelang import _nvfp4_up, _pack_nvfp4_rows, _unpack_nvfp4_rows
+    from .tilelang import _nvfp4_up, _pack_nvfp4_rows, _split_lora_change, _unpack_nvfp4_rows
+
+    rank = up_lora[1].size(2) if up_lora is not None and up_lora[1] is not None else 0
 
     def activate(out, scales=None):
         if up_lora is None:
@@ -407,11 +409,17 @@ def cmix_grouped_nvfp4_mm(
     if not x.size(0):
         return activate(x.new_empty((0, w.size(1)), dtype=out_dtype))
     q, sf, token_scale = _nvfp4_quantize(x)
-    # At most one warp tile of routes. Read linear FlashInfer codes directly
-    # to avoid packing, grouped GEMM scheduling and a separate rescale launch.
-    if rows.numel() <= 16 and out_dtype == torch.float32 and adapter is None:
-        e, n, k = w.size(0), w.size(1), x.size(1)
-        out = _nvfp4_up(k, n, top_k)(
+    # Avoid a padded grouped GEMM when most experts have at most one
+    # 16-row tile. Stage contiguous weights only for multi-tile batches.
+    e, n, k = w.size(0), w.size(1), x.size(1)
+    staged = rank > 0 and 16 < rows.numel() <= e * 16 and k % 512 == 0
+    if (rows.numel() <= 16 or staged) and out_dtype == torch.float32 and adapter is None:
+        if staged:
+            h, b, scaling = up_lora
+        else:
+            h = x.new_empty((rows.numel(), 0), dtype=torch.float32)
+            b, scaling = h.new_empty((e, n, 0)), 1.0
+        out, frozen, change = _nvfp4_up(k, n, top_k, b.size(2))(
             q,
             sf,
             token_scale,
@@ -421,7 +429,12 @@ def cmix_grouped_nvfp4_mm(
             slots,
             groups,
             padded[-1:],
+            h,
+            b,
+            float(scaling),
         )
+        if staged:
+            return out, (frozen, *_split_lora_change(n)(change))
         return activate(out)
     capacity = slots.numel()
     sf_capacity = (capacity + 127 * w.size(0) + 127) & -128
@@ -443,7 +456,7 @@ def cmix_grouped_nvfp4_mm(
     )
     # Consume padded CUTLASS rows in the LoRA epilogue. This avoids an FP32
     # intermediate and a second scatter over all routed rows.
-    if up_lora is not None and up_lora[1] is not None:
+    if rank:
         return activate(out, token_scale)
     dtype = "bfloat16" if out_dtype == torch.bfloat16 else "float32"
     unpack = _unpack_nvfp4_rows(w.size(1), top_k, dtype, adapter is not None)
@@ -458,7 +471,7 @@ def cmix_routed_lora_h(x, a, slots, expert, count, *, block_size: int, top_k: in
     from .tilelang import _routed_lora_h
 
     h = x.new_empty((x.size(0) * top_k, a.size(1)), dtype=torch.float32)
-    if h.size(0):
+    if h.numel():
         _routed_lora_h(x.size(1), a.size(1), block_size, top_k, x.dtype == torch.float32)(
             x,
             a,
@@ -479,7 +492,7 @@ def cmix_routed_lora_expand(
 
     rows = h.size(0) if token_scale is not None else base.size(0)
     width = base.size(1)
-    if b is None or not rows:
+    if b is None or not b.size(2) or not rows:
         y = base.relu().square() if relu_squared else base
         if not split_output:
             return y
