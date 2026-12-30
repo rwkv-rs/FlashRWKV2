@@ -23,6 +23,7 @@ All root-exported operators can be imported directly from `flashrwkv2` (e.g., `f
   - [CMix (ChannelMix)](#infer_cmix_forward_varlen)
   - [CMix PostNorm + TokenShift + Router](#infer_cmix_postnorm_tokenshift_forward_varlen)
   - [CMix routed expert LoRA](#infer_cmix_routed_lora_bf16)
+  - [CMix fused NVFP4 expert projection and LoRA](#infer_cmix_routed_lora_nvfp4)
   - [CMix ROSA token IDs](#infer_cmix_rosa_forward_varlen)
   - [CMix DeepEmbed and ROSA](#infer_cmix_deepembed_rosa_forward_varlen)
   - [Final PostNorm](#infer_post_norm_output_forward_varlen)
@@ -569,7 +570,7 @@ infer_cmix_routed_lora_bf16(
 ) -> torch.Tensor
 ```
 
-Adds each routed expert's LoRA update to an NVFP4 or FP8 projection without dequantizing the base weights. This inference operator returns BF16 `[T * top_k, N]` in original slot order and has no autograd support. Here `T` counts input rows and `N` is the output width.
+Adds each routed expert's LoRA update to a precomputed FP32 projection, including projections from BF16 or FP8 weights. This inference operator returns BF16 `[T * top_k, N]` in original slot order and has no autograd support. Here `T` counts input rows and `N` is the output width.
 
 | Argument | Shape and dtype | Details |
 | --- | --- | --- |
@@ -588,6 +589,25 @@ Both projections use BF16 MMA with FP32 accumulation in reduction order, without
 - For the down projection, reuse the routing tensors with one input row per slot, `top_k=1` and `relu_squared=False` to write `y` to `out[s]`.
 
 Warm up the operator before CUDA Graph capture. Routing metadata stays on the GPU and can change in place between replays at fixed capacity.
+
+### `infer_cmix_routed_lora_nvfp4`
+
+```python
+infer_cmix_routed_lora_nvfp4(
+    x, weight, weight_scale, weight_global_scale, a, b, sorted_slots, block_expert, num_post_pad,
+    *, block_size: int, top_k: int, scaling: float, relu_squared: bool,
+) -> torch.Tensor
+```
+
+Computes the base projection directly from packed NVFP4 weights. Use the same inputs, routing, BF16 output order, activation and graph capture conventions as [routed expert LoRA](#infer_cmix_routed_lora_bf16), with `block_size` 16 or 32, `N` divisible by 128 and `K` divisible by 64. Three contiguous CUDA tensors on the same device as `x` replace `base`.
+
+| Argument | Shape and dtype | Details |
+| --- | --- | --- |
+| `weight` | uint8 `[E, N, K // 2]` | Two E2M1 codes per byte, even K in the low nibble. |
+| `weight_scale` | FP8 E4M3FN `[E, N // 128, K // 64, 32, 16]` | FlashInfer 128×4 swizzle, one scale per 16 weights. |
+| `weight_global_scale` | FP32 `[E]` | Per-expert multiplier applied after the K reduction. |
+
+For expert `e`, row `n` and column `k`, the BF16 MMA weight is `bf16(E2M1(code) * weight_scale[e, n // 128, k // 64, n % 32, (n % 128 // 32) * 4 + k // 16 % 4])`. The first kernel computes the same BF16 `h` as above. The second decodes one weight tile at a time, accumulates the base and LoRA B projections in FP32 registers without split-K, and rounds `base_acc * weight_global_scale[e] + delta_acc * scaling` to BF16 before optional ReLU². It needs no FP32 base output buffer.
 
 ### `infer_cmix_rosa_forward_varlen`
 

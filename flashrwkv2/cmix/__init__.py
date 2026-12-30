@@ -252,6 +252,32 @@ def _check_moe_tensor(name, tensor, anchor, shape, dtypes=(torch.bfloat16,), *, 
         raise ValueError(f"{name} must be 4-byte aligned")
 
 
+def _check_routed_lora(x, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, scaling, relu_squared):
+    if not isinstance(block_size, int) or block_size not in (16, 32, 64, 128):
+        raise ValueError("block_size must be 16, 32, 64 or 128")
+    if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k < 1:
+        raise ValueError("top_k must be a positive integer")
+    if not isinstance(scaling, (float, int)) or not math.isfinite(scaling) or abs(scaling) > torch.finfo(torch.float32).max:
+        raise ValueError("scaling must be a finite FP32 scalar")
+    if not isinstance(relu_squared, bool):
+        raise ValueError("relu_squared must be a bool")
+    if x.ndim != 2 or a.ndim != 3 or a.numel() == 0 or not isinstance(b, torch.Tensor) or b.ndim != 3 or b.shape[1] == 0:
+        raise ValueError("routed LoRA requires x [T,K], a [E,R,K] and b [E,N,R] with positive E,R,K,N")
+    rows, channels = x.shape
+    experts, rank, _ = a.shape
+    slots, outputs = rows * top_k, b.shape[1]
+    capacity = sorted_slots.numel()
+    if capacity < slots:
+        raise ValueError("sorted_slots capacity must cover T*top_k slots")
+    _check_moe_tensor("x", x, x, (rows, channels), check_alignment=False)
+    _check_moe_tensor("a", a, x, (experts, rank, channels), check_alignment=False)
+    _check_moe_tensor("b", b, x, (experts, outputs, rank), check_alignment=False)
+    _check_moe_tensor("sorted_slots", sorted_slots, x, (capacity,), (torch.int32,))
+    _check_moe_tensor("block_expert", block_expert, x, ((capacity + block_size - 1) // block_size,), (torch.int32,))
+    _check_moe_tensor("num_post_pad", num_post_pad, x, (1,), (torch.int32,))
+    return slots, outputs
+
+
 @torch.no_grad()
 def infer_cmix_routed_lora_bf16(
     x: torch.Tensor,
@@ -274,33 +300,51 @@ def infer_cmix_routed_lora_bf16(
     """
     from .tilelang import routed_lora
 
-    if not isinstance(block_size, int) or block_size not in (16, 32, 64, 128):
-        raise ValueError("block_size must be 16, 32, 64 or 128")
-    if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k < 1:
-        raise ValueError("top_k must be a positive integer")
-    if not isinstance(scaling, (float, int)) or not math.isfinite(scaling) or abs(scaling) > torch.finfo(torch.float32).max:
-        raise ValueError("scaling must be a finite FP32 scalar")
-    if not isinstance(relu_squared, bool):
-        raise ValueError("relu_squared must be a bool")
-    if x.ndim != 2 or base.ndim != 2 or a.ndim != 3 or a.numel() == 0 or base.shape[1] == 0:
-        raise ValueError("routed LoRA requires x [T,K], base [T*top_k,N] and a [E,R,K] with positive E,R,K,N")
-    rows, channels = x.shape
-    experts, rank, _ = a.shape
-    slots, outputs = rows * top_k, base.shape[1]
-    capacity = sorted_slots.numel()
-    if capacity < slots:
-        raise ValueError("sorted_slots capacity must cover T*top_k slots")
-    _check_moe_tensor("x", x, x, (rows, channels), check_alignment=False)
+    slots, outputs = _check_routed_lora(
+        x, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, scaling, relu_squared,
+    )
     _check_moe_tensor("base", base, x, (slots, outputs), (torch.float32,))
-    _check_moe_tensor("a", a, x, (experts, rank, channels), check_alignment=False)
-    _check_moe_tensor("b", b, x, (experts, outputs, rank), check_alignment=False)
-    _check_moe_tensor("sorted_slots", sorted_slots, x, (capacity,), (torch.int32,))
-    _check_moe_tensor("block_expert", block_expert, x, ((capacity + block_size - 1) // block_size,), (torch.int32,))
-    _check_moe_tensor("num_post_pad", num_post_pad, x, (1,), (torch.int32,))
     if not slots:
         return x.new_empty((0, outputs))
     return routed_lora(
         x, base, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, float(scaling), relu_squared,
+    )
+
+
+@torch.no_grad()
+def infer_cmix_routed_lora_nvfp4(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    weight_global_scale: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    sorted_slots: torch.Tensor,
+    block_expert: torch.Tensor,
+    num_post_pad: torch.Tensor,
+    *,
+    block_size: int,
+    top_k: int,
+    scaling: float,
+    relu_squared: bool,
+) -> torch.Tensor:
+    """Fuse packed NVFP4 expert projection and BF16 LoRA in original slot order."""
+    from .tilelang import routed_lora
+
+    slots, outputs = _check_routed_lora(
+        x, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, scaling, relu_squared,
+    )
+    experts, _, channels = a.shape
+    if block_size not in (16, 32) or outputs % 128 or channels % 64:
+        raise ValueError("NVFP4 requires block_size 16 or 32, N divisible by 128 and K divisible by 64")
+    _check_moe_tensor("weight", weight, x, (experts, outputs, channels // 2), (torch.uint8,))
+    _check_moe_tensor("weight_scale", weight_scale, x, (experts, outputs // 128, channels // 64, 32, 16), (torch.float8_e4m3fn,))
+    _check_moe_tensor("weight_global_scale", weight_global_scale, x, (experts,), (torch.float32,))
+    if not slots:
+        return x.new_empty((0, outputs))
+    return routed_lora(
+        x, weight, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, float(scaling), relu_squared,
+        weight_scale, weight_global_scale,
     )
 
 
@@ -788,6 +832,7 @@ __all__ = [
     "infer_cmix_postnorm_tokenshift_forward_varlen",
     "infer_cmix_rosa_forward_varlen",
     "infer_cmix_routed_lora_bf16",
+    "infer_cmix_routed_lora_nvfp4",
     "prepare_cmix_rosa_state",
     "pretrain_cmix_bf16",
     "pretrain_cmix_deepembed_rosa_bf16",
