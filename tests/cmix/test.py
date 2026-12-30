@@ -731,7 +731,8 @@ def test_cmix_grouped_nvfp4_decode_layout(experts, rows):
 
 def test_cmix_grouped_nvfp4_ragged_layout():
     from flashrwkv2 import cmix_grouped_nvfp4_layout
-    from flashrwkv2.cmix.tilelang import _split_nvfp4_rows, _unpack_nvfp4_rows
+    from flashrwkv2 import cmix_routed_lora_expand
+    from flashrwkv2.cmix.tilelang import _unpack_nvfp4_rows
 
     counts = [0, 1, 31, 0, 128, 5, 0, 127]
     ids = torch.tensor([i for i, n in enumerate(counts) for _ in range(n)], device="cuda")
@@ -752,26 +753,36 @@ def test_cmix_grouped_nvfp4_ragged_layout():
     assert padded[-1] == offset
 
     up = torch.randn((ids.numel(), 128), device="cuda")
-    act = (up + 2**-15).relu().square()
-    frozen, high, low = _split_nvfp4_rows(128)(act, up)
+    h = torch.ones((ids.numel(), 1), device="cuda")
+    # Include increases below an FP32 ULP and crossings in both directions.
+    up[:, :3] = torch.tensor([1.0, -0.25, 0.25], device="cuda")
+    b = torch.full((len(counts), 128, 1), 2**-15, device="cuda")
+    b[:, :3, 0] = torch.tensor([2**-26, 0.5, -0.5], device="cuda")
+    update = b[0, :, 0]
     base = up.relu().square()
-    assert torch.equal(frozen, base.bfloat16())
-    assert torch.equal(high, (act - base).bfloat16())
-    assert torch.equal(low, (act - base - high).bfloat16())
+    delta = ((up.double() + update).relu().square() - up.double().relu().square()).float()
+    act, parts = cmix_routed_lora_expand(
+        h, b, up, slots, groups, padded[-1:], block_size=16, scaling=1.0, relu_squared=True, split_output=True
+    )
+    assert torch.equal(act, (up + update).relu().square())
+    frozen, change = parts.unbind()
+    assert torch.equal(frozen, base)
+    assert torch.equal(change, delta)
+    frozen = frozen.bfloat16()
     buf = torch.empty((offset, 128), device="cuda", dtype=torch.bfloat16)
     buf[rows.long()] = frozen
     scale = torch.randn(ids.numel(), device="cuda")
     actual = _unpack_nvfp4_rows(128, 1, "float32", False)(buf, scale, rows, up[:0])
     for dtype in (torch.float32, torch.bfloat16):
-        adapter = torch.randn_like(up, dtype=dtype)
+        adapter = torch.randn_like(up)
         unpack = _unpack_nvfp4_rows(128, 1, str(dtype).split(".")[-1], True)
-        assert torch.equal(unpack(buf, scale, rows, adapter), actual.to(dtype) + adapter)
+        assert torch.equal(unpack(buf, scale, rows, adapter), (actual + adapter).to(dtype))
     assert torch.equal(actual, frozen.float() * scale[:, None])
 
 
 @pytest.mark.parametrize("rank", [0, 8, 17])
-def test_cmix_grouped_nvfp4_down(rank, monkeypatch):
-    from flashrwkv2 import cmix_grouped_nvfp4_down, cmix_grouped_nvfp4_layout, cmix_grouped_nvfp4_mm
+def test_cmix_grouped_lora_down(rank, monkeypatch):
+    from flashrwkv2 import cmix_grouped_lora_down, cmix_grouped_nvfp4_layout, cmix_grouped_nvfp4_mm
 
     if torch.cuda.get_device_capability()[0] != 12:
         pytest.skip("Requires SM12x block-scaled MMA")
@@ -791,14 +802,23 @@ def test_cmix_grouped_nvfp4_down(rank, monkeypatch):
     base = up.relu().square()
     x = (up + 1e-5 * torch.randn_like(up)).relu().square()
     h = torch.randn(ids.numel(), rank, device="cuda") * 1e-5 if rank else None
-    b = _bf16((e, n, rank), 0.1) if rank else None
+    b = torch.randn(e, n, rank, device="cuda") * 0.1 if rank else None
     frozen = cmix_grouped_nvfp4_mm(base, packed, *layout)
+    # A residual below a BF16 ULP must survive cancellation in the up-projection dX.
+    adapter = 2**-12 - frozen
+    dx = cmix_grouped_nvfp4_mm(base, packed, *layout, out_dtype=torch.bfloat16, adapter=adapter)
+    assert torch.equal(dx, (frozen + adapter).bfloat16())
+    assert not torch.equal(dx, frozen.bfloat16() + adapter.bfloat16())
     # Exercise direct decode and compare against the grouped GEMM on identical rows.
     small = cmix_grouped_nvfp4_layout(ids[:4], e)
     direct = cmix_grouped_nvfp4_mm(base[:4], packed, *small)
     assert torch.equal(direct, frozen[:4])
-    actual = cmix_grouped_nvfp4_down(x, up, packed, layout, h, b, 0.37)
-    assert torch.equal(cmix_grouped_nvfp4_down(base, up, packed, layout, None, None, 1.0), frozen)
+    delta = x - base
+    parts = torch.stack((base, delta))
+    routing = layout[3], layout[4], layout[0][-1:]
+    actual = cmix_grouped_lora_down(parts, packed, *routing, 16, h, b, 0.37)
+    parts[1:].zero_()
+    assert torch.equal(cmix_grouped_lora_down(parts, packed, *routing, 16, None, None, 1.0), frozen)
     values = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device="cuda")
     decoded = torch.cat((values, -values))[codes.long()] * scales.float().repeat_interleave(16, -1)
     expected = torch.empty_like(frozen)
@@ -809,6 +829,38 @@ def test_cmix_grouped_nvfp4_down(rank, monkeypatch):
             expected[rows] += h[rows] @ b[i].float().T * 0.37
     torch.testing.assert_close(actual, frozen + expected, rtol=2e-7, atol=5e-9)
     assert torch.nn.functional.cosine_similarity((actual - frozen).flatten(), expected.flatten(), dim=0) > 0.99999
+
+
+def test_cmix_grouped_lora_down_fp8_change():
+    from flashrwkv2 import cmix_grouped_lora_down, cmix_grouped_nvfp4_layout
+
+    ids = torch.tensor([1, 0, 1, 3], device="cuda", dtype=torch.int32)
+    padded, _, _, slots, groups = cmix_grouped_nvfp4_layout(ids, 4)
+    weights = torch.eye(128, device="cuda").expand(4, -1, -1).contiguous().to(torch.float8_e4m3fn)
+    packed = weights, None, torch.ones(4, device="cuda")
+    scale = torch.tensor([0, 2**-70, 2**-10, 2**18], device="cuda")
+    delta = torch.linspace(-1, 1, 128, device="cuda") * scale[:, None]
+    parts = torch.stack((torch.zeros_like(delta), delta))
+    actual = cmix_grouped_lora_down(parts, packed, slots, groups, padded[-1:], 16, None, None, 1.0)
+    torch.testing.assert_close(actual, delta, rtol=3e-7, atol=0)
+
+
+@pytest.mark.parametrize("channels", [127, 128])
+def test_cmix_routed_lora_h_preserves_factor_tail(channels):
+    from flashrwkv2 import cmix_grouped_nvfp4_layout, cmix_routed_lora_expand, cmix_routed_lora_h
+
+    ids = torch.tensor([1, 3, 0, 2, 1, 0], device="cuda", dtype=torch.int32)
+    padded, _, _, slots, groups = cmix_grouped_nvfp4_layout(ids, 4)
+    routing = slots, groups, padded[-1:]
+    x = torch.zeros((3, channels), device="cuda", dtype=torch.bfloat16)
+    x[:, 0], x[:, -1] = 1, -1
+    a = torch.ones((4, 5, channels), device="cuda")
+    a[:, :, 0] += 2**-12
+    h = cmix_routed_lora_h(x, a, *routing, block_size=16, top_k=2)
+    assert torch.equal(h, torch.full_like(h, 2**-12))
+    base = torch.randn_like(h)
+    y = cmix_routed_lora_expand(None, None, base, *routing, block_size=16, scaling=1.0, relu_squared=False)
+    assert torch.equal(y, base)
 
 
 def test_routed_lora_fp32_stream_layer_norm():

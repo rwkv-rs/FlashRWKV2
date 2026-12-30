@@ -23,7 +23,7 @@ def _extension():
 
 
 from .cmix import (
-    cmix_grouped_nvfp4_down,
+    cmix_grouped_lora_down,
     cmix_grouped_nvfp4_layout,
     cmix_grouped_nvfp4_mm,
     cmix_routed_lora_expand,
@@ -93,7 +93,7 @@ def __getattr__(name):
 
 
 __all__ = [
-    "cmix_grouped_nvfp4_down",
+    "cmix_grouped_lora_down",
     "cmix_grouped_nvfp4_layout",
     "cmix_grouped_nvfp4_mm",
     "cmix_routed_lora_expand",
