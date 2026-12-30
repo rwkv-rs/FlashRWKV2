@@ -388,7 +388,7 @@ def cmix_grouped_nvfp4_mm(
     out_dtype: torch.dtype = torch.float32,
     adapter: torch.Tensor | None = None,
     up_lora: tuple[torch.Tensor | None, torch.Tensor | None, float] | None = None,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Use the same packed per-token NVFP4 GEMM for the up projection and dgrad."""
     from flashinfer.gemm import group_gemm_nvfp4_nt_groupwise
 
@@ -475,29 +475,38 @@ def cmix_routed_lora_expand(
     split_output: bool = False, token_scale: torch.Tensor | None = None, top_k: int = 1,
 ):
     """Expand FP32 ranks and optionally emit the frozen activation and its change for the down projection."""
-    from .tilelang import _routed_lora_expand
+    from .tilelang import _routed_lora_expand, _split_lora_change
 
     rows = h.size(0) if token_scale is not None else base.size(0)
-    planes = 2 if split_output else 0
-    parts = base.new_empty((planes, rows, base.size(1)), dtype=torch.float32)
-    if b is None:
+    width = base.size(1)
+    if b is None or not rows:
         y = base.relu().square() if relu_squared else base
-        if planes:
-            parts[0].copy_(y)
-            parts[1:].zero_()
-    else:
-        y = h.new_empty((rows, base.size(1)))
-        if rows:
-            k = top_k if token_scale is not None else 0
-            scales = token_scale if k else h.new_empty(0)
-            _routed_lora_expand(b.size(1), h.size(1), block_size, relu_squared, planes, k)(
-                h, b, base, scales, slots, expert, count, float(scaling), y, parts
-            )
-    return (y, parts) if planes else y
+        if not split_output:
+            return y
+        return y, (y.detach(), y.new_zeros((2, rows, width), dtype=torch.float16), y.new_ones(rows))
+
+    # For packed prefill the entire intermediate row fits in a CTA. Reduce
+    # its scale before scattering to avoid rereading the FP32 activation.
+    k = top_k if token_scale is not None else 0
+    fuse = bool(k and split_output and width <= 512 and rows >= b.size(0))
+    y = h.new_empty((rows, width))
+    size = rows if split_output else 0
+    frozen = h.new_empty((size, width), dtype=torch.bfloat16 if fuse else torch.float32)
+    change = h.new_empty((2 if fuse else 1, size, width), dtype=torch.float16 if fuse else torch.float32)
+    rescale = h.new_empty(rows if fuse else 0)
+    scales = token_scale if k else h.new_empty(0)
+    _routed_lora_expand(width, h.size(1), block_size, relu_squared, split_output, k, fuse)(
+        h, b, base, scales, slots, expert, count, float(scaling), y, frozen, change, rescale
+    )
+    if not split_output:
+        return y
+    if not fuse:
+        change, rescale = _split_lora_change(width)(change[0])
+    return y, (frozen, change, rescale)
 
 
 def cmix_grouped_lora_down(
-    parts: torch.Tensor,
+    parts: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     weight: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor],
     slots: torch.Tensor,
     groups: torch.Tensor,
@@ -508,17 +517,16 @@ def cmix_grouped_lora_down(
     scaling: float,
 ) -> torch.Tensor:
     """Reuse each packed NVFP4 or FP8 tile for the frozen activation and its change."""
-    from .tilelang import _fp8_lora_down, _nvfp4_lora_down, _split_lora_change
+    from .tilelang import _fp8_lora_down, _nvfp4_lora_down
 
     w, sf, alpha = weight
-    frozen, change = parts.unbind()
+    frozen, split, rescale = parts
     if not frozen.size(0):
         return frozen.new_empty((0, w.size(1)), dtype=torch.float32)
     e, n, k = w.size(0), w.size(1), frozen.size(1)
     if b is None:
         h = frozen.new_empty((frozen.size(0), 0), dtype=torch.float32)
         b = h.new_empty((e, n, 0))
-    split, rescale = _split_lora_change(k)(change)
     if sf is None:
         return _fp8_lora_down(k, n, b.size(2), block_size)(
             frozen, split, rescale, w, alpha.view(-1), slots, groups, count, h, b, float(scaling)

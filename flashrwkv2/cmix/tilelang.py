@@ -303,6 +303,20 @@ def _nvfp4_up(K, N, top_k):
     return kernel
 
 
+@T.macro
+def _store_lora_change(value, peak, Parts, Scale, row, col):
+    # Share one power of two across a routed row. Normalizing the peak
+    # into [16384, 32768) preserves small FP16 rounding remainders.
+    exponent = T.max(T.reinterpret(peak, "int32") >> 23, 15)
+    inv = T.reinterpret((268 - exponent) << 23, "float32")
+    scaled = T.ieee_mul(value, inv)
+    high = T.cast(scaled, T.float16)
+    Parts[0, row, col] = high
+    Parts[1, row, col] = T.ieee_add(scaled, -T.cast(high, T.float32))
+    if col == 0:
+        Scale[row] = T.reinterpret((exponent - 14) << 23, "float32")
+
+
 @tilelang.jit(
     out_idx=[1, 2], pass_configs={"tl.enable_fast_math": False}, compile_flags=["--fmad=false"]
 )
@@ -315,23 +329,13 @@ def _split_lora_change(K):
         Parts: T.Tensor((2, rows, K), T.float16),
         Scale: T.Tensor((rows,), T.float32),
     ):
-        # Share one power of two across a routed row. Normalizing the peak
-        # into [16384, 32768) keeps the low component out of FP16 underflow.
         with T.Kernel(rows, threads=128) as row:
             x = T.alloc_fragment((K,), T.float32)
             peak = T.alloc_fragment((1,), T.float32)
             T.copy(Change[row, :], x)
             T.reduce_absmax(x, peak, dim=0)
             for j in T.Parallel(K):
-                exponent = T.max(T.reinterpret(peak[0], "int32") >> 23, 15)
-                inv = T.reinterpret((268 - exponent) << 23, "float32")
-                scaled = T.ieee_mul(x[j], inv)
-                high = T.cast(scaled, T.float16)
-                Parts[0, row, j] = high
-                Parts[1, row, j] = T.ieee_add(scaled, -T.cast(high, T.float32))
-            for _ in T.Parallel(1):
-                exponent = T.max(T.reinterpret(peak[0], "int32") >> 23, 15)
-                Scale[row] = T.reinterpret((exponent - 14) << 23, "float32")
+                _store_lora_change(x[j], peak[0], Parts, Scale, row, j)
 
     return kernel
 
@@ -969,10 +973,10 @@ def _routed_lora_h(channels, rank, block_size, top_k, wide):
 
 
 @tilelang.jit(pass_configs=_PASSES)
-def _routed_lora_expand(outputs, rank, block_size, relu_squared, parts, top_k):
+def _routed_lora_expand(outputs, rank, block_size, relu_squared, parts, top_k, fuse):
     slots, experts, capacity, blocks = T.dynamic("slots, experts, capacity, blocks")
     tokens = T.dynamic("tokens")
-    bm, bn = min(block_size, 32), 128 if top_k else 64
+    bm, bn = (16, outputs) if fuse else (min(block_size, 32), 128 if top_k else 64)
     tiles = T.ceildiv(outputs, bn)
 
     @T.prim_func
@@ -986,14 +990,20 @@ def _routed_lora_expand(outputs, rank, block_size, relu_squared, parts, top_k):
         Count: T.Tensor((1,), T.int32),
         Scale: T.float32,
         Y: T.Tensor((slots, outputs), T.float32),
-        Parts: T.Tensor((parts, slots, outputs), T.float32),
+        Frozen: T.Tensor((slots if parts else 0, outputs), T.bfloat16 if fuse else T.float32),
+        Change: T.Tensor((2 if fuse else 1, slots if parts else 0, outputs), T.float16 if fuse else T.float32),
+        Scales: T.Tensor((slots if fuse else 0,), T.float32),
     ):
-        with T.Kernel(T.ceildiv(capacity, bm) * tiles, threads=128 if top_k else 64) as tile:
+        with T.Kernel(T.ceildiv(capacity, bm) * tiles, threads=256 if fuse else (128 if top_k else 64)) as tile:
             start, n = tile // tiles * bm, tile % tiles * bn
             if start < Count[0]:
                 e = Expert[start // block_size]
                 hi = T.alloc_fragment((bm, bn), T.float32)
                 _expand_lora(H, B, Slots, hi, start, n, e, bm, bn, slots, rank)
+                change = T.alloc_fragment((bm, bn), T.float32)
+                peak = T.alloc_fragment((bm,), T.float32)
+                if fuse:
+                    T.clear(change)
                 for i, j in T.Parallel(bm, bn):
                     slot = Slots[start + i]
                     if slot < slots and n + j < outputs:
@@ -1016,8 +1026,17 @@ def _routed_lora_expand(outputs, rank, block_size, relu_squared, parts, top_k):
                                 T.ieee_mul(update, T.ieee_add(T.ieee_add(base, base), update)),
                                 T.ieee_add(act, -frozen),
                             )
-                            Parts[0, slot, n + j] = frozen
-                            Parts[1, slot, n + j] = delta
+                            Frozen[slot, n + j] = frozen
+                            if fuse:
+                                change[i, j] = delta
+                            else:
+                                Change[0, slot, n + j] = delta
+                if fuse:
+                    T.reduce_absmax(change, peak, dim=1)
+                    for i, j in T.Parallel(bm, bn):
+                        slot = Slots[start + i]
+                        if slot < slots:
+                            _store_lora_change(change[i, j], peak[i], Change, Scales, slot, j)
 
     return kernel
 

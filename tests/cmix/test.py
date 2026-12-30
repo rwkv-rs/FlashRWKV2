@@ -765,11 +765,13 @@ def test_cmix_grouped_nvfp4_ragged_layout():
         h, b, up, slots, groups, padded[-1:], block_size=16, scaling=1.0, relu_squared=True, split_output=True
     )
     assert torch.equal(act, (up + update).relu().square())
-    frozen, change = parts.unbind()
+    frozen, split, rescale = parts
     assert torch.equal(frozen, base)
-    assert torch.equal(change, delta)
+    scaled = delta / rescale[:, None]
+    assert torch.equal(split[0], scaled.half())
+    assert torch.equal(split[1], (scaled - scaled.half()).half())
     frozen = frozen.bfloat16()
-    buf = torch.empty((offset, 128), device="cuda", dtype=torch.bfloat16)
+    buf = torch.empty((slots.numel(), 128), device="cuda", dtype=torch.bfloat16)
     buf[rows.long()] = frozen
     scale = torch.randn(ids.numel(), device="cuda")
     actual = _unpack_nvfp4_rows(128, 1, "float32", False)(buf, scale, rows, up[:0])
@@ -778,6 +780,19 @@ def test_cmix_grouped_nvfp4_ragged_layout():
         unpack = _unpack_nvfp4_rows(128, 1, str(dtype).split(".")[-1], True)
         assert torch.equal(unpack(buf, scale, rows, adapter), (actual + adapter).to(dtype))
     assert torch.equal(actual, frozen.float() * scale[:, None])
+    # Packed prefill normalizes the change before scatter. Direct decode
+    # must produce the same payload in the original slot order.
+    kwargs = dict(block_size=16, scaling=1.0, relu_squared=True, split_output=True)
+    reference, (base, split, scales) = cmix_routed_lora_expand(
+        h, b, actual, slots, groups, padded[-1:], **kwargs
+    )
+    value, packed = cmix_routed_lora_expand(
+        h, b, buf, slots, groups, padded[-1:], token_scale=scale, **kwargs
+    )
+    assert torch.equal(value, reference)
+    assert torch.equal(packed[0], base.bfloat16())
+    assert torch.equal(packed[1], split)
+    assert torch.equal(packed[2], scales)
 
 
 @pytest.mark.parametrize("rank", [0, 8, 17])
@@ -814,10 +829,12 @@ def test_cmix_grouped_lora_down(rank, monkeypatch):
     direct = cmix_grouped_nvfp4_mm(base[:4], packed, *small)
     assert torch.equal(direct, frozen[:4])
     delta = x - base
-    parts = torch.stack((base, delta))
+    from flashrwkv2.cmix.tilelang import _split_lora_change
+
+    parts = base, *_split_lora_change(k)(delta)
     routing = layout[3], layout[4], layout[0][-1:]
     actual = cmix_grouped_lora_down(parts, packed, *routing, 16, h, b, 0.37)
-    parts[1:].zero_()
+    parts[1].zero_()
     assert torch.equal(cmix_grouped_lora_down(parts, packed, *routing, 16, None, None, 1.0), frozen)
     values = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device="cuda")
     decoded = torch.cat((values, -values))[codes.long()] * scales.float().repeat_interleave(16, -1)
@@ -840,7 +857,9 @@ def test_cmix_grouped_lora_down_fp8_change():
     packed = weights, None, torch.ones(4, device="cuda")
     scale = torch.tensor([0, 2**-70, 2**-10, 2**18], device="cuda")
     delta = torch.linspace(-1, 1, 128, device="cuda") * scale[:, None]
-    parts = torch.stack((torch.zeros_like(delta), delta))
+    from flashrwkv2.cmix.tilelang import _split_lora_change
+
+    parts = torch.zeros_like(delta), *_split_lora_change(128)(delta)
     actual = cmix_grouped_lora_down(parts, packed, slots, groups, padded[-1:], 16, None, None, 1.0)
     torch.testing.assert_close(actual, delta, rtol=3e-7, atol=0)
 
