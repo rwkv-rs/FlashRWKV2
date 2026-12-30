@@ -445,17 +445,17 @@ def _routed_lora_output(H, B, Base, Slots, Count, Scale, Y, start, n, e, bm, bn,
         if slot < slots and col < outputs:
             delta = T.ieee_mul(acc[i, j], Scale)
             base = Base[slot, col] if global_scale is None else T.ieee_mul(Base[i, j], global_scale)
-            y = T.cast(T.ieee_add(base, delta), T.bfloat16)
+            y = T.cast(T.ieee_add(base, delta), Y.dtype)
             if relu_squared:
                 value = T.cast(y, T.float32)
                 positive = T.if_then_else(value < 0.0, 0.0, value)
-                Y[slot, col] = T.cast(positive * positive, T.bfloat16)
+                Y[slot, col] = T.cast(positive * positive, Y.dtype)
             else:
                 Y[slot, col] = y
 
 
 @tilelang.jit(pass_configs=_PASSES)
-def _routed_lora_b(outputs, rank, block_size, relu_squared):
+def _routed_lora_b(outputs, rank, block_size, relu_squared, out_dtype):
     slots, experts, capacity, blocks = T.dynamic("slots, experts, capacity, blocks")
     bm, bn = min(block_size, 32), 64
     tiles = T.ceildiv(outputs, bn)
@@ -469,7 +469,7 @@ def _routed_lora_b(outputs, rank, block_size, relu_squared):
         Expert: T.Tensor((blocks,), T.int32),
         Count: T.Tensor((1,), T.int32),
         Scale: T.float32,
-        Y: T.Tensor((slots, outputs), T.bfloat16),
+        Y: T.Tensor((slots, outputs), out_dtype),
     ):
         with T.Kernel(T.ceildiv(capacity, bm) * tiles, threads=128) as tile:
             start, n = tile // tiles * bm, tile % tiles * bn
@@ -481,7 +481,7 @@ def _routed_lora_b(outputs, rank, block_size, relu_squared):
 
 
 @tilelang.jit(pass_configs=_PASSES)
-def _routed_lora_nvfp4(channels, outputs, rank, block_size, top_k, relu_squared, small):
+def _routed_lora_nvfp4(channels, outputs, rank, block_size, top_k, relu_squared, small, out_dtype, split):
     rows, slots, experts, capacity, blocks = T.dynamic("rows, slots, experts, capacity, blocks")
     bm = block_size
     bn = 32 if small else (64 if outputs % 128 else 128)
@@ -492,6 +492,7 @@ def _routed_lora_nvfp4(channels, outputs, rank, block_size, top_k, relu_squared,
     @T.prim_func
     def kernel(
         X: T.Tensor((rows, channels), T.bfloat16),
+        Low: T.Tensor((rows, channels) if split else (0,), T.bfloat16),
         W: T.Tensor((experts, outputs, channels // 2), T.uint8),
         S: T.Tensor((experts, T.ceildiv(outputs, 128), channels // 64, 32, 16), T.float8_e4m3fn),
         Global: T.Tensor((experts,), T.float32),
@@ -501,7 +502,7 @@ def _routed_lora_nvfp4(channels, outputs, rank, block_size, top_k, relu_squared,
         Expert: T.Tensor((blocks,), T.int32),
         Count: T.Tensor((1,), T.int32),
         Scale: T.float32,
-        Y: T.Tensor((slots, outputs), T.bfloat16),
+        Y: T.Tensor((slots, outputs), out_dtype),
     ):
         with T.Kernel(T.min(T.ceildiv(capacity, bm), slots) * tiles, threads=threads) as tile:
             start, n = tile // tiles * bm, tile % tiles * bn
@@ -516,17 +517,28 @@ def _routed_lora_nvfp4(channels, outputs, rank, block_size, top_k, relu_squared,
                 weights = T.alloc_shared((bn, bk), T.bfloat16)
                 base = T.alloc_fragment((bm, bn), T.float32)
                 T.clear(base)
+                if split:
+                    low = T.alloc_shared((bm, bk), T.bfloat16)
+                    correction = T.alloc_fragment((bm, bn), T.float32)
+                    T.clear(correction)
                 for k in T.Pipelined(channels // bk, num_stages=2):
                     T.copy(W4[e, n:n + bn, k * bk:(k + 1) * bk], packed)
                     T.copy(S[e, n // 128, k * bk // 64:(k + 1) * bk // 64, :, :], scales)
                     for i, j in T.Parallel(bm, bk, annotations={"parallel_prefer_async": True}):
                         slot = T.if_then_else(start + i < Count[0], Slots[start + i], slots)
                         xs[i, j] = T.if_then_else(slot < slots, X[slot // top_k, k * bk + j], T.bfloat16(0))
+                        if split:
+                            low[i, j] = T.if_then_else(slot < slots, Low[slot // top_k, k * bk + j], T.bfloat16(0))
                     # FlashInfer swizzles four consecutive K groups for each of four rows spaced 32 apart.
                     for i, j in T.Parallel(bn, bk):
                         sf = scales[j // 64, i % 32, (n + i) % 128 // 32 * 4 + j // 16 % 4]
                         weights[i, j] = T.cast(packed[i, j], T.bfloat16) * T.cast(sf, T.bfloat16)
                     T.gemm(xs, weights, base, transpose_B=True, policy=T.GemmWarpPolicy.FullCol)
+                    if split:
+                        T.gemm(low, weights, correction, transpose_B=True, policy=T.GemmWarpPolicy.FullCol)
+                if split:
+                    for i, j in T.Parallel(bm, bn):
+                        base[i, j] = T.ieee_add(base[i, j], correction[i, j])
                 _routed_lora_output(H, B, base, Slots, Count, Scale, Y, start, n, e, bm, bn, rank, relu_squared, Global[e])
 
     return kernel
@@ -534,20 +546,21 @@ def _routed_lora_nvfp4(channels, outputs, rank, block_size, top_k, relu_squared,
 
 def routed_lora(
     x, base, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, scaling, relu_squared,
-    weight_scale=None, weight_global_scale=None,
+    weight_scale=None, weight_global_scale=None, *, fp32_output=False, x_low=None,
 ):
     rank, outputs = a.shape[1], b.shape[1]
     h = x.new_empty((sorted_slots.numel(), rank))
-    out = x.new_empty((x.shape[0] * top_k, outputs))
+    out = x.new_empty((x.shape[0] * top_k, outputs), dtype=torch.float32 if fp32_output else x.dtype)
+    out_dtype = "float32" if fp32_output else "bfloat16"
     metadata = sorted_slots, block_expert, num_post_pad
     x = _aligned(x)
     _routed_lora_a(x.shape[1], rank, block_size, top_k)(x, _aligned(a), *metadata, h)
     if weight_scale is None:
-        _routed_lora_b(outputs, rank, block_size, relu_squared)(h, _aligned(b), _aligned(base), *metadata, scaling, out)
+        _routed_lora_b(outputs, rank, block_size, relu_squared, out_dtype)(h, _aligned(b), _aligned(base), *metadata, scaling, out)
     else:
         small = x.shape[0] * top_k <= 128
-        _routed_lora_nvfp4(x.shape[1], outputs, rank, block_size, top_k, relu_squared, small)(
-            x, _aligned(base), _aligned(weight_scale), weight_global_scale, h, _aligned(b), *metadata, scaling, out,
+        _routed_lora_nvfp4(x.shape[1], outputs, rank, block_size, top_k, relu_squared, small, out_dtype, x_low is not None)(
+            x, x.new_empty(0) if x_low is None else _aligned(x_low), _aligned(base), _aligned(weight_scale), weight_global_scale, h, _aligned(b), *metadata, scaling, out,
         )
     return out
 

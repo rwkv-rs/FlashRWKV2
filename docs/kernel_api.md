@@ -567,10 +567,11 @@ With a live ticket, inactive rows carry NaNs in the BF16 outputs, zero routing w
 infer_cmix_routed_lora_bf16(
     x, base, a, b, sorted_slots, block_expert, num_post_pad,
     *, block_size: int, top_k: int, scaling: float, relu_squared: bool,
+    fp32_output: bool = False,
 ) -> torch.Tensor
 ```
 
-Adds each routed expert's LoRA update to a precomputed FP32 projection, including projections from BF16 or FP8 weights. This inference operator returns BF16 `[T * top_k, N]` in original slot order and has no autograd support. Here `T` counts input rows and `N` is the output width.
+Adds each routed expert's LoRA update to a precomputed FP32 projection, including projections from BF16 or FP8 weights. By default this inference operator returns BF16 `[T * top_k, N]` in original slot order and has no autograd support. Here `T` counts input rows and `N` is the output width.
 
 | Argument | Shape and dtype | Details |
 | --- | --- | --- |
@@ -590,16 +591,21 @@ Both projections use BF16 MMA with FP32 accumulation in reduction order, without
 
 Warm up the operator before CUDA Graph capture. Routing metadata stays on the GPU and can change in place between replays at fixed capacity.
 
+With `fp32_output=True` the addition, optional ReLU² and output stay in FP32. The intermediate `h` remains BF16.
+
 ### `infer_cmix_routed_lora_nvfp4`
 
 ```python
 infer_cmix_routed_lora_nvfp4(
     x, weight, weight_scale, weight_global_scale, a, b, sorted_slots, block_expert, num_post_pad,
     *, block_size: int, top_k: int, scaling: float, relu_squared: bool,
+    fp32_output: bool = False, x_low: torch.Tensor | None = None,
 ) -> torch.Tensor
 ```
 
-Computes the base projection directly from packed NVFP4 weights. Use the same inputs, routing, BF16 output order, activation and graph capture conventions as [routed expert LoRA](#infer_cmix_routed_lora_bf16), with `block_size` 16 or 32 and both `N` and `K` divisible by 64. Three contiguous CUDA tensors on the same device as `x` replace `base`.
+Computes the base projection directly from packed NVFP4 weights. Use the same inputs, routing, BF16 output order, activation and graph capture conventions as [routed expert LoRA](#infer_cmix_routed_lora_bf16), with `block_size` 16 or 32 and both `N` and `K` divisible by 64. The optional contiguous BF16 `x_low` has the same shape and device as `x`. The kernel projects both parts with the same decoded weight, adds the two FP32 accumulators before global scaling, and uses only `x` for LoRA. For the down projection pass `x = activated.bfloat16()` and `x_low = (activated - x).bfloat16()`.
+
+Three contiguous CUDA tensors on the same device as `x` replace `base`.
 
 | Argument | Shape and dtype | Details |
 | --- | --- | --- |

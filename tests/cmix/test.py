@@ -909,7 +909,8 @@ def test_cmix_moe_prep_reference_and_packed_decode_parity(channels, experts, top
         pytest.param(16, 4, 17, (33, 192, 192), id="nvfp4-wide-offset"),
     ),
 )
-def test_infer_cmix_routed_lora(block_size, top_k, rank, nvfp4_shape):
+@pytest.mark.parametrize("fp32_output", [False, True])
+def test_infer_cmix_routed_lora(block_size, top_k, rank, nvfp4_shape, fp32_output):
     from flashrwkv2 import infer_cmix_routed_lora_bf16, infer_cmix_routed_lora_nvfp4
 
     torch.manual_seed(20261229 + rank)
@@ -917,6 +918,8 @@ def test_infer_cmix_routed_lora(block_size, top_k, rank, nvfp4_shape):
     up = top_k > 1
     rows, k, n = nvfp4_shape or ((53, 2560, 768) if up else (53, 768, 2560))
     x = _leaf((rows, k), 0.5)
+    out_dtype = torch.float32 if fp32_output else torch.bfloat16
+    x_low = _bf16((rows, k), 0.001) if nvfp4_shape and not up and fp32_output else None
     a, b = _bf16((experts, rank, k), 0.05), _bf16((experts, n, rank), 0.2)
     slots = rows * top_k
     if nvfp4_shape:
@@ -957,7 +960,7 @@ def test_infer_cmix_routed_lora(block_size, top_k, rank, nvfp4_shape):
     @torch.no_grad()
     def route_and_reference(active):
         # Slot s selects expert s % active. Leave the unused capacity stale on replay.
-        expected = x.new_empty((slots, n))
+        expected = x.new_empty((slots, n), dtype=out_dtype)
         offset = 0
         for expert in range(active):
             ids = torch.arange(expert, slots, active, device="cuda")
@@ -971,19 +974,22 @@ def test_infer_cmix_routed_lora(block_size, top_k, rank, nvfp4_shape):
             delta = mma(h, b[expert]) * scaling
             if nvfp4_shape:
                 decoded = lut[codes[expert].long()] * scales[expert].float().repeat_interleave(16, dim=1)
-                projection = mma(x[ids // top_k], decoded.bfloat16()) * global_scale[expert]
+                projection = mma(x[ids // top_k], decoded.bfloat16())
+                if x_low is not None:
+                    projection += mma(x_low[ids // top_k], decoded.bfloat16())
+                projection *= global_scale[expert]
             else:
                 projection = base[ids]
-            y = (projection + delta).bfloat16()
-            expected[ids] = y.float().relu().square().bfloat16() if up else y
+            y = (projection + delta).to(out_dtype)
+            expected[ids] = y.float().relu().square().to(out_dtype) if up else y
         num_post_pad.fill_(offset)
         return expected
 
     def run():
         args = a, b, sorted_slots, block_expert, num_post_pad
-        kwargs = dict(block_size=block_size, top_k=top_k, scaling=scaling, relu_squared=up)
+        kwargs = dict(block_size=block_size, top_k=top_k, scaling=scaling, relu_squared=up, fp32_output=fp32_output)
         if nvfp4_shape:
-            return infer_cmix_routed_lora_nvfp4(x, weight, swizzled, global_scale, *args, **kwargs)
+            return infer_cmix_routed_lora_nvfp4(x, weight, swizzled, global_scale, *args, x_low=x_low, **kwargs)
         return infer_cmix_routed_lora_bf16(x, base, *args, **kwargs)
 
     matmul = torch.backends.cuda.matmul
@@ -997,7 +1003,7 @@ def test_infer_cmix_routed_lora(block_size, top_k, rank, nvfp4_shape):
         matmul.allow_bf16_reduced_precision_reduction = (False, False)
         expected = route_and_reference(experts)
         actual = run()
-        assert actual.dtype == torch.bfloat16 and not actual.requires_grad
+        assert actual.dtype == out_dtype and not actual.requires_grad
         assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
         graph = torch.cuda.CUDAGraph()

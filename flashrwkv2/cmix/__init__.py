@@ -292,11 +292,12 @@ def infer_cmix_routed_lora_bf16(
     top_k: int,
     scaling: float,
     relu_squared: bool,
+    fp32_output: bool = False,
 ) -> torch.Tensor:
     """Add routed BF16 LoRA to scaled FP32 expert outputs in original slot order.
 
     FlashInfer's padded permutation groups slots by expert. Each slot selects
-    x[slot // top_k]. Optional ReLU² consumes the BF16-rounded sum.
+    x[slot // top_k]. With fp32_output, ReLU² consumes the unrounded sum.
     """
     from .tilelang import routed_lora
 
@@ -305,9 +306,10 @@ def infer_cmix_routed_lora_bf16(
     )
     _check_moe_tensor("base", base, x, (slots, outputs), (torch.float32,))
     if not slots:
-        return x.new_empty((0, outputs))
+        return x.new_empty((0, outputs), dtype=torch.float32 if fp32_output else x.dtype)
     return routed_lora(
         x, base, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, float(scaling), relu_squared,
+        fp32_output=fp32_output,
     )
 
 
@@ -327,13 +329,21 @@ def infer_cmix_routed_lora_nvfp4(
     top_k: int,
     scaling: float,
     relu_squared: bool,
+    fp32_output: bool = False,
+    x_low: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Fuse packed NVFP4 expert projection and BF16 LoRA in original slot order."""
+    """Project the high and optional low BF16 parts with one NVFP4 weight load.
+
+    x_low corrects only the frozen base. LoRA uses x for its BF16 A projection.
+    fp32_output retains the sum through ReLU² or the subsequent route reduction.
+    """
     from .tilelang import routed_lora
 
     slots, outputs = _check_routed_lora(
         x, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, scaling, relu_squared,
     )
+    if x_low is not None:
+        _check_moe_tensor("x_low", x_low, x, x.shape, check_alignment=False)
     experts, _, channels = a.shape
     if block_size not in (16, 32) or outputs % 64 or channels % 64:
         raise ValueError("NVFP4 requires block_size 16 or 32 and N and K divisible by 64")
@@ -342,10 +352,10 @@ def infer_cmix_routed_lora_nvfp4(
     _check_moe_tensor("weight_scale", weight_scale, x, scale_shape, (torch.float8_e4m3fn,))
     _check_moe_tensor("weight_global_scale", weight_global_scale, x, (experts,), (torch.float32,))
     if not slots:
-        return x.new_empty((0, outputs))
+        return x.new_empty((0, outputs), dtype=torch.float32 if fp32_output else x.dtype)
     return routed_lora(
         x, weight, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, float(scaling), relu_squared,
-        weight_scale, weight_global_scale,
+        weight_scale, weight_global_scale, fp32_output=fp32_output, x_low=x_low,
     )
 
 
