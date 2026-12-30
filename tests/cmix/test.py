@@ -602,7 +602,7 @@ def _epilogue_reference(routed, *, fp32=True, **inputs):
 
     out = routed.flatten(0, -2)
     if "shared_out" in inputs:
-        out = (compute(out) + compute(inputs["shared_out"].flatten(0, -2))).bfloat16()
+        out = (compute(out) + compute(inputs["shared_out"].flatten(0, -2))).to(routed.dtype)
     if "s_emb" in inputs:
         normed, ids, embedding, s1, s2, s0 = (
             inputs[name] for name in ("normed", "input_ids", "s_emb", "s1", "s2", "s0")
@@ -613,15 +613,15 @@ def _epilogue_reference(routed, *, fp32=True, **inputs):
         matrices = compute(embedding).view(-1, rank, rank)[ids.flatten().long()].bfloat16()
         ss = torch.bmm(compute(p[:, None]), compute(matrices)).squeeze(1).bfloat16()
         scale = ((compute(ss) @ compute(s2)).bfloat16() + s0).bfloat16()
-        out = (compute(out) * compute(scale)).bfloat16()
+        out = (compute(out) * compute(scale)).to(routed.dtype)
     if "rosa_emb" in inputs:
         ids, embedding, proj = (inputs[name] for name in ("rosa_tokens", "rosa_emb", "rosa_proj"))
         ids = ids.flatten().long()
         features = compute(embedding)[ids.clamp_min(0)].bfloat16()
         rosa = (compute(features) @ compute(proj.t())).bfloat16()
-        out = (compute(out) + compute(rosa.masked_fill(ids[:, None] < 0, 0))).bfloat16()
+        out = (compute(out) + compute(rosa.masked_fill(ids[:, None] < 0, 0))).to(routed.dtype)
     if "residual" in inputs:
-        out = (compute(out) + compute(inputs["residual"].flatten(0, -2))).bfloat16()
+        out = (compute(out) + compute(inputs["residual"].flatten(0, -2))).to(inputs["residual"].dtype)
     return out.view_as(routed) if inputs else routed.clone()
 
 
@@ -693,6 +693,279 @@ def test_pretrain_cmix_deepembed_rosa_matches_reference(shape, mode, dtype, matr
         assert torch.equal(actual, expected)
         for got, want in zip(torch.autograd.grad(actual, leaves, dy), expected_grads, strict=True):
             assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("stream", [torch.bfloat16, torch.float32])
+def test_routed_lora_epilogue_preserves_sub_ulp_updates(stream):
+    from flashrwkv2 import infer_cmix_deepembed_rosa_forward_varlen, pretrain_cmix_deepembed_rosa_bf16
+
+    torch.manual_seed(11)
+    shape = (6, 64)
+    routed = (_binary_grid(shape).float() + 2**-13).requires_grad_()
+    inputs = _epilogue_inputs(shape, "all", torch.int32, True)
+    inputs["residual"] = inputs["residual"].to(stream).detach().requires_grad_()
+    leaves = [routed, *(t for t in inputs.values() if t.requires_grad)]
+    expected = _epilogue_reference(routed, **inputs)
+    assert not torch.equal(expected, _epilogue_reference(routed.bfloat16(), **inputs))
+    actual = pretrain_cmix_deepembed_rosa_bf16(routed, **inputs)
+    assert torch.equal(actual, expected)
+    assert torch.equal(infer_cmix_deepembed_rosa_forward_varlen(routed, **inputs), expected)
+    dy = torch.randn(shape, device="cuda", dtype=stream)
+    for got, want in zip(torch.autograd.grad(actual, leaves, dy), torch.autograd.grad(expected, leaves, dy), strict=True):
+        assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("experts, rows", [(224, 4), (8, 256), (224, 257), (257, 4)])
+def test_cmix_grouped_nvfp4_decode_layout(experts, rows):
+    from flashrwkv2 import cmix_grouped_nvfp4_layout
+
+    ids = torch.randint(experts, (rows,), device="cuda", dtype=torch.int32)
+    ids[: min(rows, 17)] = 0
+    padded, indices, scales, slots, groups = cmix_grouped_nvfp4_layout(ids, experts)
+    assert padded[0] == 0
+    assert torch.equal(padded.diff(), (ids.bincount(minlength=experts) + 15) // 16 * 16)
+    assert torch.equal(slots[indices.long()], torch.arange(rows, device="cuda"))
+    assert torch.equal(groups[indices.long() // 16], ids)
+    assert torch.equal(scales, (padded[ids] + 127 * ids) // 128 * 128 + indices - padded[ids])
+
+
+def test_cmix_grouped_nvfp4_ragged_layout():
+    from flashrwkv2 import cmix_grouped_nvfp4_layout
+    from flashrwkv2 import cmix_routed_lora_expand
+    from flashrwkv2.cmix.tilelang import _unpack_nvfp4_rows
+
+    counts = [0, 1, 31, 0, 128, 5, 0, 127]
+    ids = torch.tensor([i for i, n in enumerate(counts) for _ in range(n)], device="cuda")
+    ptr = torch.tensor([0, *counts], device="cuda").cumsum(0, dtype=torch.int32)
+    order = torch.randperm(ids.numel(), device="cuda")
+    padded, rows, scales, slots, groups = cmix_grouped_nvfp4_layout(ids, ptr, order)
+    block = 16
+    assert torch.equal(slots[rows.long()].long(), torch.arange(ids.numel(), device="cuda"))
+    offset = 0
+    for i, n in enumerate(counts):
+        assert padded[i] == offset
+        selected = order[ids == i]
+        local = torch.arange(n, device="cuda")
+        assert torch.equal(rows[selected], offset + local)
+        assert torch.equal(scales[selected], (offset + 127 * i) // 128 * 128 + local)
+        assert (groups[rows[selected] // block] == i).all()
+        offset += (n + block - 1) // block * block
+    assert padded[-1] == offset
+
+    up = torch.randn((ids.numel(), 128), device="cuda")
+    h = torch.ones((ids.numel(), 1), device="cuda")
+    # Include increases below an FP32 ULP and crossings in both directions.
+    up[:, :3] = torch.tensor([1.0, -0.25, 0.25], device="cuda")
+    b = torch.full((len(counts), 128, 1), 2**-15, device="cuda")
+    b[:, :3, 0] = torch.tensor([2**-26, 0.5, -0.5], device="cuda")
+    update = b[0, :, 0]
+    base = up.relu().square()
+    delta = ((up.double() + update).relu().square() - up.double().relu().square()).float()
+    act, parts = cmix_routed_lora_expand(
+        h, b, up, slots, groups, padded[-1:], block_size=16, scaling=1.0, relu_squared=True, split_output=True
+    )
+    assert torch.equal(act, (up + update).relu().square())
+    frozen, split, rescale = parts
+    assert torch.equal(frozen, base)
+    scaled = delta / rescale[:, None]
+    assert torch.equal(split[0], scaled.half())
+    assert torch.equal(split[1], (scaled - scaled.half()).half())
+    frozen = frozen.bfloat16()
+    buf = torch.empty((slots.numel(), 128), device="cuda", dtype=torch.bfloat16)
+    buf[rows.long()] = frozen
+    scale = torch.randn(ids.numel(), device="cuda")
+    actual = _unpack_nvfp4_rows(128, 1, "float32", False)(buf, scale, rows, up[:0])
+    for dtype in (torch.float32, torch.bfloat16):
+        adapter = torch.randn_like(up)
+        unpack = _unpack_nvfp4_rows(128, 1, str(dtype).split(".")[-1], True)
+        assert torch.equal(unpack(buf, scale, rows, adapter), (actual + adapter).to(dtype))
+    assert torch.equal(actual, frozen.float() * scale[:, None])
+    # Packed prefill normalizes the change before scatter. Direct decode
+    # must produce the same payload in the original slot order.
+    kwargs = dict(block_size=16, scaling=1.0, relu_squared=True, split_output=True)
+    reference, (base, split, scales) = cmix_routed_lora_expand(
+        h, b, actual, slots, groups, padded[-1:], **kwargs
+    )
+    value, packed = cmix_routed_lora_expand(
+        h, b, buf, slots, groups, padded[-1:], token_scale=scale, **kwargs
+    )
+    assert torch.equal(value, reference)
+    assert torch.equal(packed[0], base.bfloat16())
+    assert torch.equal(packed[1], split)
+    assert torch.equal(packed[2], scales)
+
+
+@pytest.mark.parametrize("rank,k", [(0, 128), (8, 128), (17, 128), (16, 1024), (17, 1024)])
+def test_cmix_grouped_lora_down(rank, k, monkeypatch):
+    from flashrwkv2 import cmix_grouped_lora_down, cmix_grouped_nvfp4_layout, cmix_grouped_nvfp4_mm
+
+    if torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("Requires SM12x block-scaled MMA")
+    pytest.importorskip("flashinfer")
+    monkeypatch.setattr(torch.backends.cuda.matmul, "fp32_precision", "ieee")
+    torch.manual_seed(1229)
+    e, n = 5, 256
+    ids = torch.tensor([0, 1, 3, 4, 1, 0] + [3] * 17, device="cuda", dtype=torch.int32)
+    codes = torch.randint(16, (e, n, k), device="cuda", dtype=torch.uint8)
+    w = codes[..., ::2] | (codes[..., 1::2] << 4)
+    scales = torch.rand(e, n, k // 16, device="cuda").to(torch.float8_e4m3fn)
+    swizzled = scales.view(e, -1, 4, 32, k // 64, 4).permute(0, 1, 4, 3, 2, 5)
+    alpha = torch.rand(e, device="cuda") / k**0.5
+    packed = w, swizzled.contiguous().view(torch.uint8).view(e, n, -1), alpha
+    layout = cmix_grouped_nvfp4_layout(ids, e)
+    up = torch.randn(ids.numel(), k, device="cuda")
+    base = up.relu().square()
+    x = (up + 1e-5 * torch.randn_like(up)).relu().square()
+    h = torch.randn(ids.numel(), rank, device="cuda") * 1e-5 if rank else None
+    b = torch.randn(e, n, rank, device="cuda") * 0.1 if rank else None
+    frozen = cmix_grouped_nvfp4_mm(base, packed, *layout)
+    # A residual below a BF16 ULP must survive cancellation in the up-projection dX.
+    adapter = 2**-12 - frozen
+    dx = cmix_grouped_nvfp4_mm(base, packed, *layout, out_dtype=torch.bfloat16, adapter=adapter)
+    assert torch.equal(dx, (frozen + adapter).bfloat16())
+    assert not torch.equal(dx, frozen.bfloat16() + adapter.bfloat16())
+    # Compare sparse batches and direct decode against the packed GEMM.
+    dense_ids = ids.repeat(4)
+    dense = cmix_grouped_nvfp4_mm(base.repeat(4, 1), packed, *cmix_grouped_nvfp4_layout(dense_ids, e))
+    assert torch.equal(frozen, dense[: ids.numel()])
+    if k == 1024:
+        # Cross both dispatch thresholds with different experts and rank rows per token.
+        def check_batches(fanout):
+            batches = (16, 17, 16 * e, 16 * e + 1) if fanout == 1 else (4, 5, 4 * e, 4 * e + 1)
+            inputs = torch.randn(batches[-1], k, device="cuda", dtype=torch.bfloat16)
+            routed = torch.arange(len(inputs) * fanout, device="cuda", dtype=torch.int32) % e
+            factors = torch.randn(len(routed), rank, device="cuda") * 1e-5
+
+            def project(batch, weight=b, h=factors):
+                size = batch * fanout
+                return cmix_grouped_nvfp4_mm(
+                    inputs[:batch], packed, *cmix_grouped_nvfp4_layout(routed[:size], e),
+                    top_k=fanout, up_lora=(h[:size], weight, 0.37),
+                )
+
+            y_ref, parts_ref = project(batches[-1])
+            for batch in batches[:-1]:
+                y, parts = project(batch)
+                size = batch * fanout
+                assert torch.equal(y, y_ref[:size])
+                assert torch.equal(parts[0].bfloat16(), parts_ref[0][:size])
+                assert torch.equal(parts[1], parts_ref[1][:, :size])
+                assert torch.equal(parts[2], parts_ref[2][:size])
+            from flashrwkv2 import cmix_routed_lora_h
+
+            batch = batches[1]
+            padded, _, _, slots, groups = cmix_grouped_nvfp4_layout(routed[: batch * fanout], e)
+            empty_h = cmix_routed_lora_h(
+                inputs[:batch], factors.new_empty((e, 0, k)), slots, groups, padded[-1:], block_size=16, top_k=fanout
+            )
+            assert empty_h.shape == (batch * fanout, 0)
+            empty, _ = project(batch, b[..., :0], empty_h)
+            zeros, _ = project(batch, torch.zeros_like(b))
+            assert torch.equal(empty, zeros)
+
+        check_batches(1)
+        check_batches(4)
+    small = cmix_grouped_nvfp4_layout(ids[:4], e)
+    direct = cmix_grouped_nvfp4_mm(base[:4], packed, *small)
+    assert torch.equal(direct, frozen[:4])
+    delta = x - base
+    from flashrwkv2.cmix.tilelang import _split_lora_change
+
+    parts = base, *_split_lora_change(k)(delta)
+    routing = layout[3], layout[4], layout[0][-1:]
+    actual = cmix_grouped_lora_down(parts, packed, *routing, 16, h, b, 0.37)
+    parts[1].zero_()
+    assert torch.equal(cmix_grouped_lora_down(parts, packed, *routing, 16, None, None, 1.0), frozen)
+    values = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device="cuda")
+    decoded = torch.cat((values, -values))[codes.long()] * scales.float().repeat_interleave(16, -1)
+    expected = torch.empty_like(frozen)
+    for i in range(e):
+        rows = ids == i
+        expected[rows] = (x[rows] - base[rows]) @ decoded[i].T * alpha[i]
+        if rank:
+            expected[rows] += h[rows] @ b[i].float().T * 0.37
+    torch.testing.assert_close(actual, frozen + expected, rtol=2e-7, atol=5e-9)
+    assert torch.nn.functional.cosine_similarity((actual - frozen).flatten(), expected.flatten(), dim=0) > 0.99999
+
+
+def test_cmix_grouped_lora_down_fp8_change():
+    from flashrwkv2 import cmix_grouped_lora_down, cmix_grouped_nvfp4_layout
+
+    ids = torch.tensor([1, 0, 1, 3], device="cuda", dtype=torch.int32)
+    padded, _, _, slots, groups = cmix_grouped_nvfp4_layout(ids, 4)
+    weights = torch.eye(128, device="cuda").expand(4, -1, -1).contiguous().to(torch.float8_e4m3fn)
+    packed = weights, None, torch.ones(4, device="cuda")
+    scale = torch.tensor([0, 2**-70, 2**-10, 2**18], device="cuda")
+    delta = torch.linspace(-1, 1, 128, device="cuda") * scale[:, None]
+    from flashrwkv2.cmix.tilelang import _split_lora_change
+
+    parts = torch.zeros_like(delta), *_split_lora_change(128)(delta)
+    actual = cmix_grouped_lora_down(parts, packed, slots, groups, padded[-1:], 16, None, None, 1.0)
+    torch.testing.assert_close(actual, delta, rtol=3e-7, atol=0)
+
+
+@pytest.mark.parametrize("nvfp4", [False, True])
+def test_cmix_grouped_lora_down_accumulates_sub_ulp_tiles(nvfp4):
+    from flashrwkv2 import cmix_grouped_lora_down, cmix_grouped_nvfp4_layout
+    from flashrwkv2.cmix.tilelang import _split_lora_change
+
+    if nvfp4:
+        if torch.cuda.get_device_capability()[0] != 12:
+            pytest.skip("Requires SM12x block-scaled MMA")
+        pytest.importorskip("flashinfer")
+    k, n = 512, 128
+    ids = torch.zeros(2, dtype=torch.int32, device="cuda")
+    padded, _, _, slots, groups = cmix_grouped_nvfp4_layout(ids, 1)
+    # Each K=128 tile after the first contributes exactly one FP32 ULP.
+    # Adding the eight smaller products separately to 1 loses all of them.
+    change = torch.zeros(2, k, device="cuda")
+    change[:, 0] = 1
+    change[:, 128::16] = 2**-26
+    change[1].neg_()
+    if nvfp4:
+        weight = torch.full((1, n, k // 2), 0x22, device="cuda", dtype=torch.uint8)
+        scales = torch.ones(1, n, k // 16, device="cuda").to(torch.float8_e4m3fn).view(torch.uint8)
+    else:
+        weight = torch.ones(1, n, k, device="cuda").to(torch.float8_e4m3fn)
+        scales = None
+    packed = weight, scales, torch.ones(1, device="cuda")
+    parts = torch.zeros_like(change), *_split_lora_change(k)(change)
+    actual = cmix_grouped_lora_down(parts, packed, slots, groups, padded[-1:], 16, None, None, 1.0)
+    expected = change.double().sum(1, keepdim=True).float()
+    assert torch.equal(actual, expected.expand_as(actual))
+
+
+@pytest.mark.parametrize("channels", [127, 128])
+def test_cmix_routed_lora_h_preserves_factor_tail(channels):
+    from flashrwkv2 import cmix_grouped_nvfp4_layout, cmix_routed_lora_expand, cmix_routed_lora_h
+
+    ids = torch.tensor([1, 3, 0, 2, 1, 0], device="cuda", dtype=torch.int32)
+    padded, _, _, slots, groups = cmix_grouped_nvfp4_layout(ids, 4)
+    routing = slots, groups, padded[-1:]
+    x = torch.zeros((3, channels), device="cuda", dtype=torch.bfloat16)
+    x[:, 0], x[:, -1] = 1, -1
+    a = torch.ones((4, 5, channels), device="cuda")
+    a[:, :, 0] += 2**-12
+    h = cmix_routed_lora_h(x, a, *routing, block_size=16, top_k=2)
+    assert torch.equal(h, torch.full_like(h, 2**-12))
+    base = torch.randn_like(h)
+    y = cmix_routed_lora_expand(None, None, base, *routing, block_size=16, scaling=1.0, relu_squared=False)
+    assert torch.equal(y, base)
+
+
+def test_routed_lora_fp32_stream_layer_norm():
+    from flashrwkv2 import infer_embedding_ln0_forward_varlen, infer_post_norm_output_forward_varlen
+
+    x = (_binary_grid((17, 128)).float() + torch.randn(17, 128, device="cuda") * 0.001).requires_grad_()
+    weight, bias = _binary_grid((128,)), _binary_grid((128,))
+    actual = infer_embedding_ln0_forward_varlen(x, weight, bias)
+    expected = torch.nn.functional.layer_norm(x, (128,), weight.float(), bias.float())
+    assert actual.dtype == torch.bfloat16
+    assert torch.equal(actual, infer_post_norm_output_forward_varlen(x, torch.zeros_like(x), weight, bias))
+    torch.testing.assert_close(actual.float(), expected, rtol=0.004, atol=1e-5)
+    dy = _binary_grid(x.shape)
+    dx = torch.autograd.grad(actual, x, dy)[0]
+    torch.testing.assert_close(dx, torch.autograd.grad(expected, x, dy)[0], rtol=1e-4, atol=1e-5)
 
 
 def test_pretrain_cmix_deepembed_rosa_checks_optional_groups_and_shapes():
@@ -909,7 +1182,8 @@ def test_cmix_moe_prep_reference_and_packed_decode_parity(channels, experts, top
         pytest.param(16, 4, 17, (33, 192, 192), id="nvfp4-wide-offset"),
     ),
 )
-def test_infer_cmix_routed_lora(block_size, top_k, rank, nvfp4_shape):
+@pytest.mark.parametrize("fp32_output", [False, True])
+def test_infer_cmix_routed_lora(block_size, top_k, rank, nvfp4_shape, fp32_output):
     from flashrwkv2 import infer_cmix_routed_lora_bf16, infer_cmix_routed_lora_nvfp4
 
     torch.manual_seed(20261229 + rank)
@@ -917,6 +1191,8 @@ def test_infer_cmix_routed_lora(block_size, top_k, rank, nvfp4_shape):
     up = top_k > 1
     rows, k, n = nvfp4_shape or ((53, 2560, 768) if up else (53, 768, 2560))
     x = _leaf((rows, k), 0.5)
+    out_dtype = torch.float32 if fp32_output else torch.bfloat16
+    x_low = _bf16((rows, k), 0.001) if nvfp4_shape and not up and fp32_output else None
     a, b = _bf16((experts, rank, k), 0.05), _bf16((experts, n, rank), 0.2)
     slots = rows * top_k
     if nvfp4_shape:
@@ -957,7 +1233,7 @@ def test_infer_cmix_routed_lora(block_size, top_k, rank, nvfp4_shape):
     @torch.no_grad()
     def route_and_reference(active):
         # Slot s selects expert s % active. Leave the unused capacity stale on replay.
-        expected = x.new_empty((slots, n))
+        expected = x.new_empty((slots, n), dtype=out_dtype)
         offset = 0
         for expert in range(active):
             ids = torch.arange(expert, slots, active, device="cuda")
@@ -971,19 +1247,22 @@ def test_infer_cmix_routed_lora(block_size, top_k, rank, nvfp4_shape):
             delta = mma(h, b[expert]) * scaling
             if nvfp4_shape:
                 decoded = lut[codes[expert].long()] * scales[expert].float().repeat_interleave(16, dim=1)
-                projection = mma(x[ids // top_k], decoded.bfloat16()) * global_scale[expert]
+                projection = mma(x[ids // top_k], decoded.bfloat16())
+                if x_low is not None:
+                    projection += mma(x_low[ids // top_k], decoded.bfloat16())
+                projection *= global_scale[expert]
             else:
                 projection = base[ids]
-            y = (projection + delta).bfloat16()
-            expected[ids] = y.float().relu().square().bfloat16() if up else y
+            y = (projection + delta).to(out_dtype)
+            expected[ids] = y.float().relu().square().to(out_dtype) if up else y
         num_post_pad.fill_(offset)
         return expected
 
     def run():
         args = a, b, sorted_slots, block_expert, num_post_pad
-        kwargs = dict(block_size=block_size, top_k=top_k, scaling=scaling, relu_squared=up)
+        kwargs = dict(block_size=block_size, top_k=top_k, scaling=scaling, relu_squared=up, fp32_output=fp32_output)
         if nvfp4_shape:
-            return infer_cmix_routed_lora_nvfp4(x, weight, swizzled, global_scale, *args, **kwargs)
+            return infer_cmix_routed_lora_nvfp4(x, weight, swizzled, global_scale, *args, x_low=x_low, **kwargs)
         return infer_cmix_routed_lora_bf16(x, base, *args, **kwargs)
 
     matmul = torch.backends.cuda.matmul
@@ -997,7 +1276,14 @@ def test_infer_cmix_routed_lora(block_size, top_k, rank, nvfp4_shape):
         matmul.allow_bf16_reduced_precision_reduction = (False, False)
         expected = route_and_reference(experts)
         actual = run()
-        assert actual.dtype == torch.bfloat16 and not actual.requires_grad
+        if up and nvfp4_shape and fp32_output:
+            high, low = infer_cmix_routed_lora_nvfp4(
+                x, weight, swizzled, global_scale, a, b, sorted_slots, block_expert, num_post_pad,
+                block_size=block_size, top_k=top_k, scaling=scaling, relu_squared=True, split_output=True,
+            )
+            assert torch.equal(high, expected.bfloat16())
+            assert torch.equal(low, (expected - high).bfloat16())
+        assert actual.dtype == out_dtype and not actual.requires_grad
         assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
         graph = torch.cuda.CUDAGraph()

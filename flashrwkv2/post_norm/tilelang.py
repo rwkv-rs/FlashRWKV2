@@ -51,18 +51,19 @@ def _normalize(values, centered, square, mean, variance, weight, bias, output, c
 @tilelang.jit(pass_configs={"tl.enable_fast_math": False}, out_idx=[5, 6, 7], compile_flags=["--fmad=false"])
 def _forward(
     channels: int, eps: float, has_res: bool, save_stats: bool = True,
-    store_res: bool = True, rows_per_block: int = 1,
+    store_res: bool = True, rows_per_block: int = 1, wide: bool = False,
 ):
+    stream = "float32" if wide else "bfloat16"
     rows = T.dynamic("rows")
     block, row_threads, layout = _row_layout(channels, rows_per_block)
 
     @T.prim_func
     def kernel(
-        X: T.Tensor((rows, channels), "bfloat16"),
-        res: T.Tensor((rows, channels), "bfloat16"),
+        X: T.Tensor((rows, channels), stream),
+        res: T.Tensor((rows, channels), stream),
         Weight: T.Tensor((channels,), "bfloat16"),
         Bias: T.Tensor((channels,), "bfloat16"),
-        Sum: T.Tensor((rows if store_res else 0, channels), "bfloat16"),
+        Sum: T.Tensor((rows if store_res else 0, channels), stream),
         Y: T.Tensor((rows, channels), "bfloat16"),
         Mean: T.Tensor((rows if save_stats else 0,), "float32"),
         Rstd: T.Tensor((rows if save_stats else 0,), "float32"),
@@ -84,7 +85,7 @@ def _forward(
                     if has_res:
                         values[r, c] = T.cast(
                             T.cast(X[row, c], "float32") + T.cast(res[row, c], "float32"),
-                            "bfloat16",
+                            stream,
                         )
                         if store_res:
                             Sum[row, c] = values[r, c]
@@ -108,8 +109,9 @@ def _forward(
 @tilelang.jit(pass_configs={"tl.enable_fast_math": False}, out_idx=[6, 7, 8], compile_flags=["--fmad=false"])
 def _backward(
     channels: int, has_dsum: bool, rows_per_block: int = 1,
-    need_weight: bool = True, need_bias: bool = True,
+    need_weight: bool = True, need_bias: bool = True, wide: bool = False,
 ):
+    stream = "float32" if wide else "bfloat16"
     rows = T.dynamic("rows")
     block = max(32, tilelang.next_power_of_2(channels))
     threads = min(256, max(32, block // 8))
@@ -121,12 +123,12 @@ def _backward(
     @T.prim_func
     def kernel(
         DY: T.Tensor((rows, channels), "bfloat16"),
-        DSum: T.Tensor((rows, channels), "bfloat16"),
+        DSum: T.Tensor((rows, channels), stream),
         Weight: T.Tensor((channels,), "bfloat16"),
-        Sum: T.Tensor((rows, channels), "bfloat16"),
+        Sum: T.Tensor((rows, channels), stream),
         Mean: T.Tensor((rows,), "float32"),
         Rstd: T.Tensor((rows,), "float32"),
-        DX: T.Tensor((rows, channels), "bfloat16"),
+        DX: T.Tensor((rows, channels), stream),
         DW: T.Tensor((T.ceildiv(rows, rows_per_block) if need_weight else 0, channels), "float32"),
         DB: T.Tensor((T.ceildiv(rows, rows_per_block) if need_bias else 0, channels), "float32"),
     ):
@@ -185,7 +187,7 @@ class _Norm(torch.autograd.Function):
     def forward(ctx, x, weight, bias, res, eps):
         total = torch.empty_like(x) if res is not None else x
         rows_per_block = _ROW_CONFIGS.get(_config_key(x, res is not None), 1)
-        y, mean, rstd = _forward(x.shape[-1], eps, res is not None, True, True, rows_per_block)(
+        y, mean, rstd = _forward(x.shape[-1], eps, res is not None, True, True, rows_per_block, x.dtype == torch.float32)(
             x, res if res is not None else x, weight, bias, total
         )
         ctx.save_for_backward(total, weight, mean, rstd)
@@ -203,8 +205,8 @@ class _Norm(torch.autograd.Function):
 
         group = min(32, tilelang.next_power_of_2(max(1, total.shape[0] // 128)))
         need_weight, need_bias = ctx.needs_input_grad[1:3]
-        dx, dw, db = _backward(total.shape[-1], dsum is not None, group, need_weight, need_bias)(
-            dy, dsum.contiguous() if dsum is not None else dy, weight, total, mean, rstd
+        dx, dw, db = _backward(total.shape[-1], dsum is not None, group, need_weight, need_bias, total.dtype == torch.float32)(
+            dy, dsum.contiguous() if dsum is not None else total, weight, total, mean, rstd
         )
         return (
             dx, sum_partials(dw) if need_weight else None, sum_partials(db) if need_bias else None,
@@ -221,7 +223,7 @@ def _compiled_norm(x, weight, bias, res, eps, save, return_res):
     store = res is not None and (save or return_res)
     total = torch.empty_like(x) if store else x.new_empty((0, x.shape[-1]))
     group = _ROW_CONFIGS.get(_config_key(x, res is not None), 1)
-    y, mean, rstd = _forward(x.shape[-1], eps, res is not None, save, store, group)(
+    y, mean, rstd = _forward(x.shape[-1], eps, res is not None, save, store, group, x.dtype == torch.float32)(
         x, x if res is None else res, weight, bias, total,
     )
     result_sum = total if store else x.clone() if return_res else None
@@ -232,7 +234,7 @@ def _compiled_norm(x, weight, bias, res, eps, save, return_res):
 def _compiled_norm_fake(x, weight, bias, res, eps, save, return_res):
     total = torch.empty_like(x) if (res is not None and save) or return_res else None
     stats = x.shape[0] if save else 0
-    return torch.empty_like(x), total, x.new_empty(stats, dtype=torch.float32), x.new_empty(stats, dtype=torch.float32)
+    return torch.empty_like(x, dtype=torch.bfloat16), total, x.new_empty(stats, dtype=torch.float32), x.new_empty(stats, dtype=torch.float32)
 
 
 def _compiled_norm_context(ctx, inputs, output):
@@ -273,8 +275,11 @@ _compiled_norm.register_autograd(_compiled_norm_backward, setup_context=_compile
 
 def _check_inputs(x, weight, bias, res, eps):
     tensors = (x, weight, bias) if res is None else (x, weight, bias, res)
-    if any(t.dtype != torch.bfloat16 or not t.is_cuda for t in tensors):
-        raise ValueError("norm inputs must be CUDA bfloat16 tensors")
+    if (
+        x.dtype not in (torch.bfloat16, torch.float32) or (res is not None and res.dtype != x.dtype)
+        or weight.dtype != torch.bfloat16 or bias.dtype != torch.bfloat16 or any(not t.is_cuda for t in tensors)
+    ):
+        raise ValueError("norm expects CUDA bfloat16 affine parameters and matching bfloat16 or float32 residuals")
     if x.ndim < 2 or x.numel() == 0 or weight.shape != (x.shape[-1],) or bias.shape != weight.shape:
         raise ValueError("norm expects nonempty [..., C] inputs and [C] affine parameters")
     if any(t.device != x.device or not t.is_contiguous() for t in tensors):
@@ -297,11 +302,11 @@ def norm(
     *,
     return_res: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """ln over the final dimension, with an optional BF16-rounded res sum.
+    """ln over the final dimension, with a BF16 or FP32 residual stream.
 
     Forward is identical with and without autograd. Casts have PyTorch's usual
     identity gradient; ln statistics and all arithmetic are FP32. ``return_res``
-    exposes the same rounded sum used to compute the statistics.
+    exposes the same sum used to compute the statistics.
     """
     if torch.compiler.is_compiling():
         flat = x.view(-1, x.shape[-1])
@@ -319,7 +324,7 @@ def norm(
         total = torch.empty_like(flat) if store_res else flat
         buffer = total if store_res else flat.new_empty((0, x.shape[-1]))
         rows_per_block = _ROW_CONFIGS.get(_config_key(flat, res is not None), 1)
-        y, _, _ = _forward(x.shape[-1], float(eps), res is not None, False, store_res, rows_per_block)(
+        y, _, _ = _forward(x.shape[-1], float(eps), res is not None, False, store_res, rows_per_block, x.dtype == torch.float32)(
             flat, flat_res if flat_res is not None else flat, weight, bias, buffer
         )
     return (y.view_as(x), total.view_as(x)) if return_res else y.view_as(x)

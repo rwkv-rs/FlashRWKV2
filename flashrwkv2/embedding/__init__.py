@@ -12,6 +12,9 @@ def infer_embedding_ln0_forward_varlen(
     """Apply initial LayerNorm (ln0) to BF16 embeddings using FP32 statistics."""
     from ..post_norm.tilelang import norm
 
+    if embedding.dtype == torch.float32:
+        # HF casts the BF16 affine parameters to the residual dtype before LN.
+        weight, bias = weight.bfloat16(), bias.bfloat16()
     return norm(embedding, weight, bias, eps=eps)
 
 

@@ -190,14 +190,20 @@ def pretrain_cmix_deepembed_rosa_bf16(
     rosa_proj: torch.Tensor | None = None,
     residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Apply RWKV-7S DeepEmbed + ROSA (+ optional shared/residual) with BF16 rounding at each boundary."""
+    """Apply DeepEmbed and ROSA. FP32 routes stay wide through the residual addition."""
     shape = routed_out.shape
     if routed_out.ndim not in (2, 3) or shape[-1] == 0:
         raise ValueError("routed_out must have shape [B,T,C] or [N,C] with positive C")
     for tensor in (routed_out, shared_out, normed, residual):
         if tensor is not None and (tensor.shape != shape or not tensor.is_contiguous()):
             raise ValueError("CMix epilogue activations must be contiguous and match routed_out")
-    for tensor in (routed_out, shared_out, normed, s_emb, s1, s2, s0, rosa_emb, rosa_proj, residual):
+    if not routed_out.is_cuda or routed_out.dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError("routed_out must be CUDA bfloat16 or float32")
+    if residual is not None and (
+        residual.device != routed_out.device or residual.dtype not in (torch.bfloat16, routed_out.dtype)
+    ):
+        raise ValueError("residual must use BF16 or the routed dtype on the same device")
+    for tensor in (shared_out, normed, s_emb, s1, s2, s0, rosa_emb, rosa_proj):
         if tensor is not None and (
             tensor.device != routed_out.device or not tensor.is_cuda or tensor.dtype != torch.bfloat16
         ):
@@ -230,7 +236,7 @@ def pretrain_cmix_deepembed_rosa_bf16(
         if rosa_emb.ndim != 2 or rosa_emb.numel() == 0 or rosa_proj.shape != (channels, rosa_emb.shape[1]):
             raise ValueError("ROSA requires rosa_emb [V,D] and rosa_proj [C,D] with positive V and D")
     if shared_out is None and normed is None and rosa_tokens is None and residual is None:
-        return routed_out.clone()
+        return routed_out.to(torch.bfloat16, copy=True)
 
     from .tilelang import deepembed_rosa
 
@@ -292,11 +298,12 @@ def infer_cmix_routed_lora_bf16(
     top_k: int,
     scaling: float,
     relu_squared: bool,
+    fp32_output: bool = False,
 ) -> torch.Tensor:
     """Add routed BF16 LoRA to scaled FP32 expert outputs in original slot order.
 
     FlashInfer's padded permutation groups slots by expert. Each slot selects
-    x[slot // top_k]. Optional ReLU² consumes the BF16-rounded sum.
+    x[slot // top_k]. With fp32_output, ReLU² consumes the unrounded sum.
     """
     from .tilelang import routed_lora
 
@@ -305,9 +312,255 @@ def infer_cmix_routed_lora_bf16(
     )
     _check_moe_tensor("base", base, x, (slots, outputs), (torch.float32,))
     if not slots:
-        return x.new_empty((0, outputs))
+        return x.new_empty((0, outputs), dtype=torch.float32 if fp32_output else x.dtype)
     return routed_lora(
         x, base, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, float(scaling), relu_squared,
+        fp32_output=fp32_output,
+    )
+
+
+def cmix_grouped_nvfp4_layout(
+    ids: torch.Tensor,
+    indptr: torch.Tensor | int,
+    order: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, ...]:
+    """Use sorted IDs with offsets for training or unsorted IDs and the expert count for inference."""
+    from .tilelang import _id_dtype, _nvfp4_decode_layout, _nvfp4_layout
+
+    if isinstance(indptr, int):
+        experts = indptr
+        if 0 < ids.numel() <= 256 and experts <= 256:
+            capacity = min(ids.numel() * 16, (ids.numel() + experts * 15) // 16 * 16)
+            slots = ids.new_empty(capacity, dtype=torch.int32)
+            groups = slots.new_empty(capacity // 16)
+            padded, rows, scales = _nvfp4_decode_layout(_id_dtype(ids), experts)(ids, slots, groups)
+            return padded, rows, scales, slots, groups
+        ids, order = ids.sort()
+        indptr = torch.searchsorted(
+            ids,
+            torch.arange(experts + 1, device=ids.device, dtype=ids.dtype),
+            out_int32=True,
+        )
+
+    if not ids.numel():
+        return (indptr,) + (indptr[:0],) * 4
+    experts = indptr.numel() - 1
+    block = 16
+    counts = (indptr.diff() + block - 1) & -block
+    padded = torch.cat((indptr[:1], counts.cumsum(0, dtype=torch.int32)))
+    capacity = min(ids.numel() * block, (ids.numel() + experts * (block - 1)) // block * block)
+    slots = indptr.new_full((capacity,), ids.numel())
+    groups = indptr.new_empty(capacity // block)
+    rows, scales = _nvfp4_layout(_id_dtype(ids), order is not None, block)(
+        ids,
+        indptr,
+        padded,
+        order if order is not None else ids.new_empty(0, dtype=torch.int64),
+        slots,
+        groups,
+    )
+    return padded, rows, scales, slots, groups
+
+
+def _nvfp4_quantize(x: torch.Tensor):
+    import flashinfer
+
+    q, sf, token_scale = flashinfer.nvfp4_quantize(
+        x.bfloat16().contiguous(),
+        1.0 / (448 * 6),
+        sfLayout=flashinfer.SfLayout.layout_linear,
+        per_token_activation=True,
+        backend="cuda",
+    )
+    return q.view(torch.uint8).reshape(x.size(0), -1), sf.view(torch.uint8).reshape(x.size(0), -1), token_scale.view(-1)
+
+
+def cmix_grouped_nvfp4_mm(
+    x: torch.Tensor,
+    weight: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    padded: torch.Tensor,
+    rows: torch.Tensor,
+    sf_rows: torch.Tensor,
+    slots: torch.Tensor,
+    groups: torch.Tensor,
+    *,
+    top_k: int = 1,
+    out_dtype: torch.dtype = torch.float32,
+    adapter: torch.Tensor | None = None,
+    up_lora: tuple[torch.Tensor | None, torch.Tensor | None, float] | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Use the same packed per-token NVFP4 GEMM for the up projection and dgrad."""
+    from flashinfer.gemm import group_gemm_nvfp4_nt_groupwise
+
+    from .tilelang import _nvfp4_up, _pack_nvfp4_rows, _split_lora_change, _unpack_nvfp4_rows
+
+    rank = up_lora[1].size(2) if up_lora is not None and up_lora[1] is not None else 0
+
+    def activate(out, scales=None):
+        if up_lora is None:
+            return out
+        h, b, scaling = up_lora
+        return cmix_routed_lora_expand(
+            h, b, out, slots, groups, padded[-1:], block_size=16, scaling=scaling,
+            relu_squared=True, split_output=True, token_scale=scales, top_k=top_k,
+        )
+
+    w, w_sf, w_alpha = weight
+    if not x.size(0):
+        return activate(x.new_empty((0, w.size(1)), dtype=out_dtype))
+    q, sf, token_scale = _nvfp4_quantize(x)
+    # Avoid a padded grouped GEMM when most experts have at most one
+    # 16-row tile. Stage contiguous weights only for multi-tile batches.
+    e, n, k = w.size(0), w.size(1), x.size(1)
+    staged = rank > 0 and 16 < rows.numel() <= e * 16 and k % 512 == 0
+    if (rows.numel() <= 16 or staged) and out_dtype == torch.float32 and adapter is None:
+        if staged:
+            h, b, scaling = up_lora
+        else:
+            h = x.new_empty((rows.numel(), 0), dtype=torch.float32)
+            b, scaling = h.new_empty((e, n, 0)), 1.0
+        out, frozen, change = _nvfp4_up(k, n, top_k, b.size(2))(
+            q,
+            sf,
+            token_scale,
+            w,
+            w_sf.view(e, n // 128, k // 64, 32, 16),
+            w_alpha,
+            slots,
+            groups,
+            padded[-1:],
+            h,
+            b,
+            float(scaling),
+        )
+        if staged:
+            return out, (frozen, *_split_lora_change(n)(change))
+        return activate(out)
+    capacity = slots.numel()
+    sf_capacity = (capacity + 127 * w.size(0) + 127) & -128
+    a = q.new_empty((capacity, q.size(1)))
+    a_sf = sf.new_empty((sf_capacity, sf.size(1)))
+    _pack_nvfp4_rows(sf.size(1), top_k)(q, sf, rows, sf_rows, a, a_sf.view(-1))
+    out = group_gemm_nvfp4_nt_groupwise(
+        a,
+        w,
+        a_sf,
+        w_sf,
+        padded,
+        alpha=w_alpha,
+        tile_m=128,
+        tile_n=32 if rows.numel() < w.size(0) else 128,
+        tile_k=128,
+        swap_ab=True,
+        out_dtype=torch.bfloat16,
+    )
+    # Consume padded CUTLASS rows in the LoRA epilogue. This avoids an FP32
+    # intermediate and a second scatter over all routed rows.
+    if rank:
+        return activate(out, token_scale)
+    dtype = "bfloat16" if out_dtype == torch.bfloat16 else "float32"
+    unpack = _unpack_nvfp4_rows(w.size(1), top_k, dtype, adapter is not None)
+    out = unpack(
+        out, token_scale, rows, adapter if adapter is not None else x.new_empty((0, w.size(1)), dtype=torch.float32)
+    )
+    return activate(out)
+
+
+def cmix_routed_lora_h(x, a, slots, expert, count, *, block_size: int, top_k: int):
+    """Project the routed inputs into FP32 rank space in original slot order."""
+    from .tilelang import _routed_lora_h
+
+    h = x.new_empty((x.size(0) * top_k, a.size(1)), dtype=torch.float32)
+    if h.numel():
+        _routed_lora_h(x.size(1), a.size(1), block_size, top_k, x.dtype == torch.float32)(
+            x,
+            a,
+            slots,
+            expert,
+            count,
+            h,
+        )
+    return h
+
+
+def cmix_routed_lora_expand(
+    h, b, base, slots, expert, count, *, block_size: int, scaling: float, relu_squared: bool,
+    split_output: bool = False, token_scale: torch.Tensor | None = None, top_k: int = 1,
+):
+    """Expand FP32 ranks and optionally emit the frozen activation and its change for the down projection."""
+    from .tilelang import _routed_lora_expand, _split_lora_change
+
+    rows = h.size(0) if token_scale is not None else base.size(0)
+    width = base.size(1)
+    if b is None or not b.size(2) or not rows:
+        y = base.relu().square() if relu_squared else base
+        if not split_output:
+            return y
+        return y, (y.detach(), y.new_zeros((2, rows, width), dtype=torch.float16), y.new_ones(rows))
+
+    # For packed prefill the entire intermediate row fits in a CTA. Reduce
+    # its scale before scattering to avoid rereading the FP32 activation.
+    k = top_k if token_scale is not None else 0
+    fuse = bool(k and split_output and width <= 512 and rows >= b.size(0))
+    y = h.new_empty((rows, width))
+    size = rows if split_output else 0
+    frozen = h.new_empty((size, width), dtype=torch.bfloat16 if fuse else torch.float32)
+    change = h.new_empty((2 if fuse else 1, size, width), dtype=torch.float16 if fuse else torch.float32)
+    rescale = h.new_empty(rows if fuse else 0)
+    scales = token_scale if k else h.new_empty(0)
+    _routed_lora_expand(width, h.size(1), block_size, relu_squared, split_output, k, fuse)(
+        h, b, base, scales, slots, expert, count, float(scaling), y, frozen, change, rescale
+    )
+    if not split_output:
+        return y
+    if not fuse:
+        change, rescale = _split_lora_change(width)(change[0])
+    return y, (frozen, change, rescale)
+
+
+def cmix_grouped_lora_down(
+    parts: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    weight: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor],
+    slots: torch.Tensor,
+    groups: torch.Tensor,
+    count: torch.Tensor,
+    block_size: int,
+    h: torch.Tensor | None,
+    b: torch.Tensor | None,
+    scaling: float,
+) -> torch.Tensor:
+    """Reuse each packed NVFP4 or FP8 tile for the frozen activation and its change."""
+    from .tilelang import _fp8_lora_down, _nvfp4_lora_down
+
+    w, sf, alpha = weight
+    frozen, split, rescale = parts
+    if not frozen.size(0):
+        return frozen.new_empty((0, w.size(1)), dtype=torch.float32)
+    e, n, k = w.size(0), w.size(1), frozen.size(1)
+    if b is None:
+        h = frozen.new_empty((frozen.size(0), 0), dtype=torch.float32)
+        b = h.new_empty((e, n, 0))
+    if sf is None:
+        return _fp8_lora_down(k, n, b.size(2), block_size)(
+            frozen, split, rescale, w, alpha.view(-1), slots, groups, count, h, b, float(scaling)
+        )
+    q, scales, token_scale = _nvfp4_quantize(frozen)
+    return _nvfp4_lora_down(k, n, b.size(2))(
+        q,
+        scales,
+        token_scale,
+        w,
+        sf.view(torch.float8_e4m3fn).view(e, n // 128, k // 64, 32, 16),
+        alpha,
+        slots,
+        groups,
+        count,
+        split[0],
+        split[1],
+        rescale,
+        h,
+        b,
+        float(scaling),
     )
 
 
@@ -327,13 +580,25 @@ def infer_cmix_routed_lora_nvfp4(
     top_k: int,
     scaling: float,
     relu_squared: bool,
-) -> torch.Tensor:
-    """Fuse packed NVFP4 expert projection and BF16 LoRA in original slot order."""
+    fp32_output: bool = False,
+    x_low: torch.Tensor | None = None,
+    split_output: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Project the high and optional low BF16 parts with one NVFP4 weight load.
+
+    x_low corrects only the frozen base. LoRA uses x for its BF16 A projection.
+    fp32_output retains the sum through ReLU² or the subsequent route reduction.
+    split_output writes ReLU² directly as a pair of BF16 tensors for the next projection.
+    """
     from .tilelang import routed_lora
 
     slots, outputs = _check_routed_lora(
         x, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, scaling, relu_squared,
     )
+    if split_output and (not relu_squared or fp32_output):
+        raise ValueError("split_output requires relu_squared=True and fp32_output=False")
+    if x_low is not None:
+        _check_moe_tensor("x_low", x_low, x, x.shape, check_alignment=False)
     experts, _, channels = a.shape
     if block_size not in (16, 32) or outputs % 64 or channels % 64:
         raise ValueError("NVFP4 requires block_size 16 or 32 and N and K divisible by 64")
@@ -342,10 +607,11 @@ def infer_cmix_routed_lora_nvfp4(
     _check_moe_tensor("weight_scale", weight_scale, x, scale_shape, (torch.float8_e4m3fn,))
     _check_moe_tensor("weight_global_scale", weight_global_scale, x, (experts,), (torch.float32,))
     if not slots:
-        return x.new_empty((0, outputs))
+        empty = x.new_empty((0, outputs), dtype=torch.float32 if fp32_output else x.dtype)
+        return (empty, torch.empty_like(empty)) if split_output else empty
     return routed_lora(
         x, weight, a, b, sorted_slots, block_expert, num_post_pad, block_size, top_k, float(scaling), relu_squared,
-        weight_scale, weight_global_scale,
+        weight_scale, weight_global_scale, fp32_output=fp32_output, x_low=x_low, split_output=split_output,
     )
 
 
@@ -528,10 +794,11 @@ def infer_cmix_deepembed_rosa_forward_varlen(
     if not isinstance(routed_out, torch.Tensor) or routed_out.ndim != 2 or routed_out.numel() == 0:
         raise ValueError("routed_out must have nonempty packed shape [N,C]")
     rows, channels = routed_out.shape
-    _check_moe_tensor("routed_out", routed_out, routed_out, (rows, channels))
+    _check_moe_tensor("routed_out", routed_out, routed_out, (rows, channels), (torch.bfloat16, torch.float32))
     for name, tensor in (("shared_out", shared_out), ("residual", residual)):
         if tensor is not None:
-            _check_moe_tensor(name, tensor, routed_out, (rows, channels))
+            dtypes = (torch.bfloat16, torch.float32) if name == "residual" and routed_out.dtype == torch.float32 else (torch.bfloat16,)
+            _check_moe_tensor(name, tensor, routed_out, (rows, channels), dtypes)
     deepembed = (normed, input_ids, s_emb, s1, s2, s0)
     rosa = (rosa_tokens, rosa_emb, rosa_proj)
     if any(t is not None for t in deepembed):
@@ -558,7 +825,7 @@ def infer_cmix_deepembed_rosa_forward_varlen(
         _check_moe_tensor("rosa_emb", rosa_emb, routed_out, rosa_emb.shape)
         _check_moe_tensor("rosa_proj", rosa_proj, routed_out, (channels, rosa_emb.shape[1]))
     if shared_out is None and normed is None and rosa_tokens is None and residual is None:
-        return routed_out.clone()
+        return routed_out.to(torch.bfloat16, copy=True)
     return deepembed_rosa(routed_out, shared_out, *deepembed, *rosa, residual)
 
 
@@ -828,6 +1095,11 @@ def pretrain_cmix_rosa_forward(input_ids: torch.Tensor, *, cu_seqlens: torch.Ten
 
 
 __all__ = [
+    "cmix_grouped_lora_down",
+    "cmix_grouped_nvfp4_layout",
+    "cmix_grouped_nvfp4_mm",
+    "cmix_routed_lora_expand",
+    "cmix_routed_lora_h",
     "infer_cmix_deepembed_rosa_forward_varlen",
     "infer_cmix_forward_varlen",
     "infer_cmix_postnorm_tokenshift_forward_varlen",

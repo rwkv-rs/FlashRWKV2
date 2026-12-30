@@ -22,6 +22,7 @@ All root-exported operators can be imported directly from `flashrwkv2` (e.g., `f
   - [FP8 E4M3 TMix Readout](#infer_tmix_readout_wfp8e4m3_abf16_forward_varlen--infer_tmix_readout_wfp8e4m3_afp8e4m3_forward_varlen)
   - [CMix (ChannelMix)](#infer_cmix_forward_varlen)
   - [CMix PostNorm + TokenShift + Router](#infer_cmix_postnorm_tokenshift_forward_varlen)
+  - [CMix per-token NVFP4](#cmix_grouped_nvfp4_layout--cmix_grouped_nvfp4_mm)
   - [CMix routed expert LoRA](#infer_cmix_routed_lora_bf16)
   - [CMix fused NVFP4 expert projection and LoRA](#infer_cmix_routed_lora_nvfp4)
   - [CMix ROSA token IDs](#infer_cmix_rosa_forward_varlen)
@@ -92,7 +93,7 @@ Several projection operators accept optional LoRA/NoRA keyword arguments prefixe
 - **Forward precision**: BF16 token activations and weights with FP32 accumulation and reductions across training, prefill, and decode.
 - **RWKV-7S FP8 projections** use E4M3 weights with FP32 scales. Decode widens each E4M3 weight to BF16 on chip and applies its FP32 scale to the accumulated dot product. Prefill quantizes activations per token and uses FP8 matrix multiplication. Both accumulate in FP32 and return BF16.
 - **Deterministic reductions**: Linear projections execute BF16 MMA in strictly increasing `K` order (no split-K). LayerNorm, head LayerNorm, and vocabulary reductions use fixed reduction trees.
-- **BF16 rounding boundaries**: `res + x` rounds to BF16 before LayerNorm; projection, gate, TokenShift, and WKV outputs round to BF16 at identical boundaries across training and inference.
+- **Rounding boundaries** follow the residual dtype before ln. The normalized output, TokenShift and WKV activations use BF16. With native NVFP4 expert LoRA, the residual stream and its gradient use FP32 across blocks.
 - **State precision**:
   - Training, RL rollout, evaluation, and sampling search use **FP32** WKV state (`[slots, H, D, D]` or `[B, H, D, D]`) with no narrowing between tokens.
   - General serving on SM89 (RTX 4090) and SM120 (PRO 6000) prefers **FP16** WKV state: BF16 token I/O, FP32 recurrence arithmetic, and per-token FP16 state rounding.
@@ -561,16 +562,38 @@ Returns `(res_out, normed, flat, topk_weights, topk_indices, flat_fp8, flat_scal
 
 With a live ticket, inactive rows carry NaNs in the BF16 outputs, zero routing weights, and expert index `0`. When FP8 output is enabled, inactive rows carry zero E4M3 values and a finite positive scale of `1e-12 / 448`. An invalid live ticket applies the same padding to all rows. Only valid active rows update the state pool and the optional `save_normalized` buffer.
 
+### cmix_grouped_nvfp4_layout / cmix_grouped_nvfp4_mm / cmix_grouped_lora_down
+
+Compute the layout once per routing decision from sorted expert IDs and int32 group offsets.
+For inference pass the unsorted token-major IDs and the number of experts.
+Up to 256 assignments and 256 experts fit in a single block for the histogram and prefix sum.
+Each expert block contains 16 slots.
+The layout contains padded group offsets, row and scale-row indices, the reverse slot mapping
+and the expert for each block. The scales use the SM12x swizzled 128-row layout.
+
+The frozen projection uses FlashInfer per-token NVFP4 quantization and a packed E2M1 weight bank,
+E4M3 block scales and FP32 per-expert scales. Set top_k for the up projection to reuse a token's
+codes across its slots. The learner uses a transposed bank for the input gradient.
+
+Pass the up epilogue's `(frozen, split, rescale)` tuple to `cmix_grouped_lora_down`.
+The epilogue computes the change in squared ReLU before rounding the frozen activation.
+It scales the change by a power of two per routed row and splits it into two FP16 components.
+The down kernel reuses each packed weight tile for the frozen projection and both components.
+The frozen projection uses W4A4 for NVFP4 or W8A16 for FP8. The LoRA factors and rank
+projection stay in FP32. The kernel accumulates the activation change and LoRA expansion
+in FP32 before adding them to the frozen output.
+
 ### `infer_cmix_routed_lora_bf16`
 
 ```python
 infer_cmix_routed_lora_bf16(
     x, base, a, b, sorted_slots, block_expert, num_post_pad,
     *, block_size: int, top_k: int, scaling: float, relu_squared: bool,
+    fp32_output: bool = False,
 ) -> torch.Tensor
 ```
 
-Adds each routed expert's LoRA update to a precomputed FP32 projection, including projections from BF16 or FP8 weights. This inference operator returns BF16 `[T * top_k, N]` in original slot order and has no autograd support. Here `T` counts input rows and `N` is the output width.
+Adds each routed expert's LoRA update to a precomputed FP32 projection, including projections from BF16 or FP8 weights. By default this inference operator returns BF16 `[T * top_k, N]` in original slot order and has no autograd support. Here `T` counts input rows and `N` is the output width.
 
 | Argument | Shape and dtype | Details |
 | --- | --- | --- |
@@ -590,16 +613,23 @@ Both projections use BF16 MMA with FP32 accumulation in reduction order, without
 
 Warm up the operator before CUDA Graph capture. Routing metadata stays on the GPU and can change in place between replays at fixed capacity.
 
+With `fp32_output=True` the addition, optional ReLU² and output stay in FP32. The intermediate `h` remains BF16.
+
 ### `infer_cmix_routed_lora_nvfp4`
 
 ```python
 infer_cmix_routed_lora_nvfp4(
     x, weight, weight_scale, weight_global_scale, a, b, sorted_slots, block_expert, num_post_pad,
     *, block_size: int, top_k: int, scaling: float, relu_squared: bool,
-) -> torch.Tensor
+    fp32_output: bool = False, x_low: torch.Tensor | None = None, split_output: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 ```
 
-Computes the base projection directly from packed NVFP4 weights. Use the same inputs, routing, BF16 output order, activation and graph capture conventions as [routed expert LoRA](#infer_cmix_routed_lora_bf16), with `block_size` 16 or 32 and both `N` and `K` divisible by 64. Three contiguous CUDA tensors on the same device as `x` replace `base`.
+Computes the base projection directly from packed NVFP4 weights. Use the same inputs, routing, BF16 output order, activation and graph capture conventions as [routed expert LoRA](#infer_cmix_routed_lora_bf16), with `block_size` 16 or 32 and both `N` and `K` divisible by 64. The optional contiguous BF16 `x_low` has the same shape and device as `x`. The kernel projects both parts with the same decoded weight, adds the two FP32 accumulators before global scaling, and uses only `x` for LoRA. For the down projection pass `x = activated.bfloat16()` and `x_low = (activated - x).bfloat16()`.
+
+With `relu_squared=True`, `split_output=True` returns the BF16 pair directly from the activation epilogue. It is mutually exclusive with `fp32_output=True`.
+
+Three contiguous CUDA tensors on the same device as `x` replace `base`.
 
 | Argument | Shape and dtype | Details |
 | --- | --- | --- |
@@ -641,7 +671,7 @@ infer_cmix_deepembed_rosa_forward_varlen(
 )
 ```
 
-Starts from BF16 `routed_out [N, C]` and adds optional BF16 `shared_out [N, C]`. It applies the DeepEmbed multiplier, adds the ROSA projection, then adds optional BF16 `residual [N, C]`. Each stage preserves the BF16 rounding of the RWKV-7S forward pass. The operator returns a new BF16 tensor of shape `[N, C]`.
+Starts from BF16 or FP32 `routed_out [N, C]` and adds optional BF16 `shared_out [N, C]`. It applies the DeepEmbed multiplier, adds the ROSA projection, then adds an optional residual of shape [N, C] in BF16 or the routed dtype. BF16 routes preserve per-stage rounding. FP32 routes use FP32 arithmetic through the residual addition. The output follows the residual dtype and defaults to BF16 when the residual is absent.
 
 | Optional group | Inputs |
 | --- | --- |
@@ -665,7 +695,7 @@ infer_post_norm_output_forward_varlen(
 ) -> torch.Tensor
 ```
 
-Computes `ln(bf16(x + res))` with FP32 statistics for the final model output layer.
+Computes ln of the residual sum with FP32 statistics. Both inputs use the same dtype, BF16 or FP32. The normalized output uses BF16.
 
 - **Inputs**: `x, res: bfloat16 [..., C]`; `weight, bias: bfloat16 [C]`.
 - **Returns**: `bfloat16 [..., C]`.
@@ -1037,7 +1067,7 @@ pretrain_cmix_deepembed_rosa_bf16(
 ) -> torch.Tensor
 ```
 
-Applies the RWKV-7S ChannelMix epilogue to routed expert output and optionally shared expert output. Activations and weights are CUDA BF16 on the same device. `routed_out`, `shared_out`, `normed`, and `residual` are contiguous and use the same `[B, T, C]` or `[N, C]` shape. Supply each optional group in full.
+Applies the RWKV-7S ChannelMix epilogue to routed expert output and optionally shared expert output. Activations and weights are CUDA BF16 on the same device except that `routed_out` also accepts FP32. `routed_out`, `shared_out`, `normed`, and `residual` are contiguous and use the same `[B, T, C]` or `[N, C]` shape. Supply each optional group in full.
 
 | Group | Inputs |
 | --- | --- |
@@ -1046,7 +1076,7 @@ Applies the RWKV-7S ChannelMix epilogue to routed expert output and optionally s
 
 Both ID tensors are CUDA `int32` or `int64` with shape `[B, T]` or `[N]`. DeepEmbed requires IDs in `[0, V)`. Negative ROSA IDs contribute zero and nonnegative IDs must be less than `V_rosa`. Backward accumulates contributions from repeated IDs into the same embedding row.
 
-Training, packed prefill and decode share the epilogue. It adds shared output, multiplies by the DeepEmbed scale, adds ROSA, then adds the optional residual. Each projection and each of those arithmetic steps rounds to BF16. DeepEmbed separately rounds the `ss @ s2` projection and the subsequent addition of `s0`. The output is contiguous BF16 matching `routed_out.shape`. With every optional input omitted it returns a differentiable copy. Backward recomputes the base and scale from caller inputs, retaining only the two `[N, R]` DeepEmbed intermediates as extra saved activations.
+Training, packed prefill and decode share the epilogue. It adds shared output, multiplies by the DeepEmbed scale, adds ROSA, then adds the optional residual. The DeepEmbed and ROSA projections use BF16. The routed path keeps the dtype of `routed_out` until the final store. FP32 routes accept an FP32 residual and preserve it through the following ln. The normalized activations use BF16. DeepEmbed separately rounds the `ss @ s2` projection and the subsequent addition of `s0`. The output is contiguous in the residual dtype (default BF16) matching `routed_out.shape`. With every optional input omitted it returns a differentiable copy. Backward recomputes the base and scale from caller inputs, retaining only the two `[N, R]` DeepEmbed intermediates as extra saved activations.
 
 ---
 
